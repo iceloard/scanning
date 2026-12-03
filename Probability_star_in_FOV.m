@@ -36,7 +36,7 @@ close all;
 % 每次仅提取7°视场角锥附近的候选星，再进行精确投影和视场判断。
 %
 % 输出：
-%   Probability_star_in_FOV.mat
+%   Probability_star_in_FOV_Result.mat
 %   Probability_star_in_FOV_FieldProbability.png
 %   Probability_star_in_FOV_AdjacentJointProbability.png
 %   Probability_star_in_FOV_AdjacentJointSummary.png
@@ -482,65 +482,65 @@ for target_index = 1:target_count
 end
 
 %% 11. 汇总结构体
-Probability_star_in_FOV = struct();
+Probability_star_in_FOV_Result = struct();
 
-Probability_star_in_FOV.catalog_file = catalog_file;
-Probability_star_in_FOV.catalog_star_count = catalog_star_count;
-Probability_star_in_FOV.monte_carlo_count = monte_carlo_count;
-Probability_star_in_FOV.random_seed = random_seed;
-Probability_star_in_FOV.grid_size = grid_size;
-Probability_star_in_FOV.field_count = field_count;
-Probability_star_in_FOV.field_fov_deg = field_fov_deg;
-Probability_star_in_FOV.field_pitch_mm = field_pitch_mm;
-Probability_star_in_FOV.front_focal_length_mm = front_focal_length_mm;
-Probability_star_in_FOV.full_fov_deg = full_fov_deg;
-Probability_star_in_FOV.field_half_width_mm = field_half_width_mm;
-Probability_star_in_FOV.array_envelope_deg = array_envelope_deg;
-Probability_star_in_FOV.system_focal_length_mm = system_focal_length_mm;
-Probability_star_in_FOV.detector_pixel_size_um = detector_pixel_size_um;
-Probability_star_in_FOV.detector_size_px = detector_size_px;
-Probability_star_in_FOV.detector_fov_estimated_deg = detector_fov_deg;
+Probability_star_in_FOV_Result.catalog_file = catalog_file;
+Probability_star_in_FOV_Result.catalog_star_count = catalog_star_count;
+Probability_star_in_FOV_Result.monte_carlo_count = monte_carlo_count;
+Probability_star_in_FOV_Result.random_seed = random_seed;
+Probability_star_in_FOV_Result.grid_size = grid_size;
+Probability_star_in_FOV_Result.field_count = field_count;
+Probability_star_in_FOV_Result.field_fov_deg = field_fov_deg;
+Probability_star_in_FOV_Result.field_pitch_mm = field_pitch_mm;
+Probability_star_in_FOV_Result.front_focal_length_mm = front_focal_length_mm;
+Probability_star_in_FOV_Result.full_fov_deg = full_fov_deg;
+Probability_star_in_FOV_Result.field_half_width_mm = field_half_width_mm;
+Probability_star_in_FOV_Result.array_envelope_deg = array_envelope_deg;
+Probability_star_in_FOV_Result.system_focal_length_mm = system_focal_length_mm;
+Probability_star_in_FOV_Result.detector_pixel_size_um = detector_pixel_size_um;
+Probability_star_in_FOV_Result.detector_size_px = detector_size_px;
+Probability_star_in_FOV_Result.detector_fov_estimated_deg = detector_fov_deg;
 
-Probability_star_in_FOV.field_id_grid = reshape(1:field_count, ...
+Probability_star_in_FOV_Result.field_id_grid = reshape(1:field_count, ...
     grid_size,grid_size)';
-Probability_star_in_FOV.field_row = field_row;
-Probability_star_in_FOV.field_col = field_col;
-Probability_star_in_FOV.field_center_x_mm = field_center_x_mm;
-Probability_star_in_FOV.field_center_y_mm = field_center_y_mm;
+Probability_star_in_FOV_Result.field_row = field_row;
+Probability_star_in_FOV_Result.field_col = field_col;
+Probability_star_in_FOV_Result.field_center_x_mm = field_center_x_mm;
+Probability_star_in_FOV_Result.field_center_y_mm = field_center_y_mm;
 
-Probability_star_in_FOV.field_detection_probability = ...
+Probability_star_in_FOV_Result.field_detection_probability = ...
     field_detection_probability;
-Probability_star_in_FOV.field_mean_star_count = field_mean_star_count;
-Probability_star_in_FOV.field_std_star_count = field_std_star_count;
-Probability_star_in_FOV.field_count_axis = 0:max_exact_stars_per_field;
-Probability_star_in_FOV.field_count_probability = field_count_probability;
-Probability_star_in_FOV.field_overflow_probability = field_overflow_probability;
-Probability_star_in_FOV.field_probability_at_least_1_2_3 = ...
+Probability_star_in_FOV_Result.field_mean_star_count = field_mean_star_count;
+Probability_star_in_FOV_Result.field_std_star_count = field_std_star_count;
+Probability_star_in_FOV_Result.field_count_axis = 0:max_exact_stars_per_field;
+Probability_star_in_FOV_Result.field_count_probability = field_count_probability;
+Probability_star_in_FOV_Result.field_overflow_probability = field_overflow_probability;
+Probability_star_in_FOV_Result.field_probability_at_least_1_2_3 = ...
     field_probability_at_least;
 
-Probability_star_in_FOV.adjacent_pair_a = pair_a;
-Probability_star_in_FOV.adjacent_pair_b = pair_b;
-Probability_star_in_FOV.adjacent_pair_type = pair_type;
-Probability_star_in_FOV.adjacent_pair_orientation = pair_orientation;
-Probability_star_in_FOV.adjacent_pair_type_names = pair_type_names;
-Probability_star_in_FOV.adjacent_joint_probability = adjacent_joint_probability;
-Probability_star_in_FOV.conditional_b_given_a = conditional_b_given_a;
-Probability_star_in_FOV.conditional_a_given_b = conditional_a_given_b;
-Probability_star_in_FOV.mean_joint_probability_by_type = ...
+Probability_star_in_FOV_Result.adjacent_pair_a = pair_a;
+Probability_star_in_FOV_Result.adjacent_pair_b = pair_b;
+Probability_star_in_FOV_Result.adjacent_pair_type = pair_type;
+Probability_star_in_FOV_Result.adjacent_pair_orientation = pair_orientation;
+Probability_star_in_FOV_Result.adjacent_pair_type_names = pair_type_names;
+Probability_star_in_FOV_Result.adjacent_joint_probability = adjacent_joint_probability;
+Probability_star_in_FOV_Result.conditional_b_given_a = conditional_b_given_a;
+Probability_star_in_FOV_Result.conditional_a_given_b = conditional_a_given_b;
+Probability_star_in_FOV_Result.mean_joint_probability_by_type = ...
     mean_joint_probability_by_type;
-Probability_star_in_FOV.mean_conditional_probability_by_type = ...
+Probability_star_in_FOV_Result.mean_conditional_probability_by_type = ...
     mean_conditional_probability_by_type;
-Probability_star_in_FOV.horizontal_joint_probability = horizontal_joint;
-Probability_star_in_FOV.vertical_joint_probability = vertical_joint;
-Probability_star_in_FOV.diagonal_down_right_joint_probability = ...
+Probability_star_in_FOV_Result.horizontal_joint_probability = horizontal_joint;
+Probability_star_in_FOV_Result.vertical_joint_probability = vertical_joint;
+Probability_star_in_FOV_Result.diagonal_down_right_joint_probability = ...
     diagonal_down_right_joint;
-Probability_star_in_FOV.diagonal_down_left_joint_probability = ...
+Probability_star_in_FOV_Result.diagonal_down_left_joint_probability = ...
     diagonal_down_left_joint;
 
-Probability_star_in_FOV.scan_order = scan_order;
-Probability_star_in_FOV.target_star_numbers = target_star_numbers;
-Probability_star_in_FOV.scan_result = scan_result;
-Probability_star_in_FOV.sample_map_data = sample_map_data;
+Probability_star_in_FOV_Result.scan_order = scan_order;
+Probability_star_in_FOV_Result.target_star_numbers = target_star_numbers;
+Probability_star_in_FOV_Result.scan_result = scan_result;
+Probability_star_in_FOV_Result.sample_map_data = sample_map_data;
 
 %% 12. 49个微视场的单星出现概率热力图
 field_probability_figure = figure( ...
@@ -705,23 +705,23 @@ if save_sample_maps && ~isempty(sample_map_data)
 end
 
 %% 16. 保存结果
-Probability_star_in_FOV.figure_field_probability = ...
+Probability_star_in_FOV_Result.figure_field_probability = ...
     fullfile(root_dir,'Probability_star_in_FOV_FieldProbability.png');
-Probability_star_in_FOV.figure_adjacent_joint_probability = ...
+Probability_star_in_FOV_Result.figure_adjacent_joint_probability = ...
     fullfile(root_dir,'Probability_star_in_FOV_AdjacentJointProbability.png');
-Probability_star_in_FOV.figure_adjacent_joint_summary = ...
+Probability_star_in_FOV_Result.figure_adjacent_joint_summary = ...
     fullfile(root_dir,'Probability_star_in_FOV_AdjacentJointSummary.png');
-Probability_star_in_FOV.figure_conditional_probability = ...
+Probability_star_in_FOV_Result.figure_conditional_probability = ...
     fullfile(root_dir,'Probability_star_in_FOV_ConditionalProbability.png');
-Probability_star_in_FOV.figure_sample_maps = ...
+Probability_star_in_FOV_Result.figure_sample_maps = ...
     fullfile(root_dir,'Probability_star_in_FOV_SampleMaps.png');
 
-output_mat_file = fullfile(root_dir,'Probability_star_in_FOV.mat');
+output_mat_file = fullfile(root_dir,'Probability_star_in_FOV_Result.mat');
 try
-    save(output_mat_file,'Probability_star_in_FOV','-v7.3');
+    save(output_mat_file,'Probability_star_in_FOV_Result','-v7.3');
 catch save_error
     warning('使用-v7.3保存失败，改用默认MAT格式：%s',save_error.message);
-    save(output_mat_file,'Probability_star_in_FOV');
+    save(output_mat_file,'Probability_star_in_FOV_Result');
 end
 
 %% 17. 输出关键统计结果
