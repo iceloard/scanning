@@ -36,7 +36,7 @@ close all;
 % 每次仅提取7°视场角锥附近的候选星，再进行精确投影和视场判断。
 %
 % 输出：
-%   Probability_star_in_FOV_Result.mat
+%   Probability_star_in_FOV.mat
 %   Probability_star_in_FOV_FieldProbability.png
 %   Probability_star_in_FOV_AdjacentJointProbability.png
 %   Probability_star_in_FOV_AdjacentJointSummary.png
@@ -716,7 +716,7 @@ Probability_star_in_FOV_Result.figure_conditional_probability = ...
 Probability_star_in_FOV_Result.figure_sample_maps = ...
     fullfile(root_dir,'Probability_star_in_FOV_SampleMaps.png');
 
-output_mat_file = fullfile(root_dir,'Probability_star_in_FOV_Result.mat');
+output_mat_file = fullfile(root_dir,'Probability_star_in_FOV.mat');
 try
     save(output_mat_file,'Probability_star_in_FOV_Result','-v7.3');
 catch save_error
