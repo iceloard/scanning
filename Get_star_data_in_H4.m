@@ -13,7 +13,10 @@ close all;
 %   4. 49个圆形微视场内的星点总数不少于4颗，才接受该姿态；
 %   5. 最终生成1000组有效姿态；
 %   6. img_show_num指定需要显示的样本编号，默认显示第1组；
-%   7. 仅显示图像，不将图像或数据保存到本地文件。
+%   7. 每个微视场内的星点进一步投影到640×512像素平面；
+%   8. 仅保留像素坐标有效的星点，至少4颗有效星才接受姿态；
+%   9. 将全部姿态和星点数据写入可运行的数据脚本Star_data_H4_1205.m；
+%  10. 两幅图像仅显示，不保存到本地文件。
 %
 % 星表格式：
 %   twoMASS_list(:,1:4) = [星等, wx, wy, wz]
@@ -52,6 +55,18 @@ field_pitch_mm = 4.0;
 front_focal_length_mm = 300.83;
 full_fov_deg = 7.0;
 
+% 后端微视场成像参数，沿用Probability_star_in_FOV.m中的光学参数
+system_focal_length_mm = 1489.0;
+detector_pixel_size_um = 20.0;
+detector_pixel_size_mm = detector_pixel_size_um*1e-3;
+detector_width_px = 640;
+detector_height_px = 512;
+detector_center_x_px = 320;
+detector_center_y_px = 256;
+
+% 生成的数据以MATLAB脚本形式存储，运行该脚本即可载入结构体
+data_output_file = fullfile(root_dir,'Star_data_H4_1205.m');
+
 target_pose_count = 1000;
 minimum_star_count = 4;
 
@@ -80,8 +95,13 @@ end
 if field_fov_deg <= 0 || field_fov_deg >= 180
     error('微视场角度参数不合法。');
 end
-if field_pitch_mm <= 0 || front_focal_length_mm <= 0
-    error('视场中心间距和焦距必须为正数。');
+if field_pitch_mm <= 0 || front_focal_length_mm <= 0 || ...
+        system_focal_length_mm <= 0 || detector_pixel_size_mm <= 0
+    error('视场中心间距和焦距、像元尺寸必须为正数。');
+end
+if detector_width_px < 1 || detector_height_px < 1 || ...
+        detector_center_x_px <= 0 || detector_center_y_px <= 0
+    error('后端探测器尺寸或像素中心设置不合法。');
 end
 if target_pose_count < 1 || fix(target_pose_count) ~= target_pose_count
     error('target_pose_count必须为正整数。');
@@ -170,9 +190,14 @@ catalog_index = build_catalog_index_h4( ...
 attitude_all_rad = zeros(target_pose_count,3);
 attitude_all_deg = zeros(target_pose_count,3);
 
-% field_star_count_all的行对应49个视场，列对应1000组有效姿态
+% field_star_count_all和total_star_count仅统计像素坐标有效的星点
 field_star_count_all = zeros(field_count,target_pose_count);
 total_star_count = zeros(target_pose_count,1);
+
+% 同时保留圆形视场内的原始星点数量，便于区分无效星点
+raw_field_star_count_all = zeros(field_count,target_pose_count);
+raw_total_star_count_all = zeros(target_pose_count,1);
+invalid_star_count_all = zeros(target_pose_count,1);
 
 % 每组姿态对应的星点信息
 star_data = cell(target_pose_count,1);
@@ -216,7 +241,7 @@ while accepted_pose_count < target_pose_count && attempt_count < max_attempts
         star_mag_now = zeros(0,1);
         star_catalog_index_now = zeros(0,1);
         star_field_id_now = zeros(0,1);
-        field_star_count_now = zeros(field_count,1);
+        camera_vector_star = zeros(3,0);
 
         %% 6.3 星表方向矢量投影到相机像面
         if ~isempty(candidate_catalog_index)
@@ -256,6 +281,7 @@ while accepted_pose_count < target_pose_count && attempt_count < max_attempts
                     x_candidate = x_image_mm(valid_candidate);
                     y_candidate = y_image_mm(valid_candidate);
                     catalog_index_candidate = catalog_index_front(valid_candidate);
+                    camera_vector_candidate = camera_vector_front(:,valid_candidate);
 
                     %% 6.5 使用圆形边界判断星点是否落入选通视场
                     dx = x_candidate-field_center_x_mm(candidate_field_id);
@@ -272,19 +298,51 @@ while accepted_pose_count < target_pose_count && attempt_count < max_attempts
                             catalog_index_candidate(inside_circle);
                         star_field_id_now = ...
                             candidate_field_id(inside_circle);
+                        camera_vector_star = ...
+                            camera_vector_candidate(:,inside_circle);
 
                         star_mag_now = catalog_mag(star_catalog_index_now);
-
-                        field_star_count_now = accumarray( ...
-                            star_field_id_now,1,[field_count,1]);
                     end
                 end
             end
         end
 
-        %% 6.6 判断当前姿态是否满足最少星点数量要求
-        current_total_star_count = numel(star_x_now);
+        %% 6.6 将每颗星投影到其所属微视场的640×512像素平面
+        raw_total_star_count_now = numel(star_x_now);
+        raw_field_star_count_now = zeros(field_count,1);
+        valid_field_star_count_now = zeros(field_count,1);
+        pixel_x_now = nan(raw_total_star_count_now,1);
+        pixel_y_now = nan(raw_total_star_count_now,1);
+        pixel_valid_now = false(raw_total_star_count_now,1);
 
+        if raw_total_star_count_now > 0
+            raw_field_star_count_now = accumarray( ...
+                star_field_id_now,1,[field_count,1]);
+
+            [pixel_x_now,pixel_y_now] = project_stars_to_micro_fov_pixels_h4( ...
+                camera_vector_star,star_field_id_now, ...
+                field_center_x_mm,field_center_y_mm, ...
+                front_focal_length_mm,system_focal_length_mm, ...
+                detector_pixel_size_mm, ...
+                detector_center_x_px,detector_center_y_px);
+
+            % MATLAB图像坐标采用1-based坐标，像素中心按用户指定为(320,256)
+            pixel_valid_now = isfinite(pixel_x_now) & isfinite(pixel_y_now) & ...
+                pixel_x_now >= 1 & pixel_x_now <= detector_width_px & ...
+                pixel_y_now >= 1 & pixel_y_now <= detector_height_px;
+
+            if any(pixel_valid_now)
+                valid_field_star_count_now = accumarray( ...
+                    star_field_id_now(pixel_valid_now),1,[field_count,1]);
+            end
+        end
+
+        % 无效像素坐标的星点不参与有效星数统计和姿态接受判断
+        current_total_star_count = nnz(pixel_valid_now);
+        current_invalid_star_count = ...
+            raw_total_star_count_now-current_total_star_count;
+
+        %% 6.7 判断当前姿态是否满足最少有效星点数量要求
         if current_total_star_count >= minimum_star_count
 
             accepted_pose_count = accepted_pose_count+1;
@@ -293,26 +351,43 @@ while accepted_pose_count < target_pose_count && attempt_count < max_attempts
             attitude_all_deg(accepted_pose_count,:) = attitude_rad*180/pi;
 
             field_star_count_all(:,accepted_pose_count) = ...
-                field_star_count_now;
+                valid_field_star_count_now;
             total_star_count(accepted_pose_count) = ...
                 current_total_star_count;
 
+            raw_field_star_count_all(:,accepted_pose_count) = ...
+                raw_field_star_count_now;
+            raw_total_star_count_all(accepted_pose_count) = ...
+                raw_total_star_count_now;
+            invalid_star_count_all(accepted_pose_count) = ...
+                current_invalid_star_count;
+
+            % 保留原star_data中的全部字段，并补充像素坐标及有效性信息。
+            % field_star_count/total_star_count保留原始圆形视场计数；
+            % valid_field_star_count/valid_total_star_count为有效像素计数。
             star_data{accepted_pose_count} = struct( ...
                 'catalog_index',star_catalog_index_now, ...
                 'magnitude',star_mag_now, ...
                 'x_mm',star_x_now, ...
                 'y_mm',star_y_now, ...
                 'field_id',star_field_id_now, ...
-                'field_star_count',field_star_count_now, ...
-                'total_star_count',current_total_star_count);
+                'field_star_count',raw_field_star_count_now, ...
+                'total_star_count',raw_total_star_count_now, ...
+                'pixel_x',pixel_x_now, ...
+                'pixel_y',pixel_y_now, ...
+                'pixel_valid',pixel_valid_now, ...
+                'valid_field_star_count',valid_field_star_count_now, ...
+                'valid_total_star_count',current_total_star_count, ...
+                'invalid_star_count',current_invalid_star_count);
 
             if mod(accepted_pose_count,50) == 0 || ...
                     accepted_pose_count == 1 || ...
                     accepted_pose_count == target_pose_count
-                fprintf(['已接受姿态 %4d/%4d，当前姿态星点数=%d，' ...
-                    '累计尝试次数=%d\n'], ...
+                fprintf(['已接受姿态 %4d/%4d，有效星点数=%d，原始星点数=%d，' ...
+                    '无效星点数=%d，累计尝试次数=%d\n'], ...
                     accepted_pose_count,target_pose_count, ...
-                    current_total_star_count,attempt_count);
+                    current_total_star_count,raw_total_star_count_now, ...
+                    current_invalid_star_count,attempt_count);
             end
         end
 
@@ -336,10 +411,25 @@ fprintf('有效姿态数量           : %d\n',accepted_pose_count);
 fprintf('总尝试次数             : %d\n',attempt_count);
 fprintf('姿态接受率             : %.4f%%\n', ...
     100*accepted_pose_count/attempt_count);
-fprintf('平均每组姿态星点数     : %.4f\n',mean(total_star_count));
-fprintf('最少星点数             : %d\n',min(total_star_count));
-fprintf('最多星点数             : %d\n',max(total_star_count));
+fprintf('平均每组有效星点数     : %.4f\n',mean(total_star_count));
+fprintf('最少有效星点数         : %d\n',min(total_star_count));
+fprintf('最多有效星点数         : %d\n',max(total_star_count));
+fprintf('无效星点总数           : %d\n',sum(invalid_star_count_all));
 fprintf('============================================================\n');
+
+%% 7.1 将1000组姿态及星点数据写入Star_data_H4_1205.m
+write_star_data_script_h4( ...
+    data_output_file,attitude_all_rad,attitude_all_deg, ...
+    field_star_count_all,total_star_count, ...
+    raw_field_star_count_all,raw_total_star_count_all, ...
+    invalid_star_count_all,star_data, ...
+    grid_size,field_fov_deg,field_pitch_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    detector_pixel_size_um,detector_width_px,detector_height_px, ...
+    detector_center_x_px,detector_center_y_px, ...
+    attempt_count,random_seed);
+
+fprintf('数据脚本已生成           : %s\n',data_output_file);
 
 %% 8. 输出每组姿态的基本统计信息
 % 姿态矩阵单位为deg，列依次为RA、Dec、Roll。
@@ -428,9 +518,10 @@ for k = 1:field_count
 
     % 仅当视场内星点数量大于0时显示数量，不显示0
     field_count_now = selected_star_data.field_star_count(k);
-    if show_field_count_labels && field_count_now > 0
+    if show_field_count_labels && ...
+            selected_star_data.valid_field_star_count(k) > 0
         text(center_u,center_v+7, ...
-            sprintf('%d',field_count_now), ...
+            sprintf('%d',selected_star_data.valid_field_star_count(k)), ...
             'Color',[0.80,0.05,0.05], ...
             'FontSize',8, ...
             'FontWeight','bold', ...
@@ -439,15 +530,20 @@ for k = 1:field_count
     end
 end
 
-% 叠加星点中心标记，便于观察圆形视场内的星点位置
+% 叠加有效星点；像素平面越界的星点用灰色叉号标出，但不计入有效星数
 [star_u,star_v] = map_mm_to_pixel_h4( ...
     selected_star_data.x_mm,selected_star_data.y_mm, ...
     full_half_width_mm,image_size_px);
 
-if ~isempty(star_u)
-    scatter(star_u,star_v,20, ...
+valid_star_mask = selected_star_data.pixel_valid;
+if any(valid_star_mask)
+    scatter(star_u(valid_star_mask),star_v(valid_star_mask),20, ...
         [0.95,0.48,0.02],'filled', ...
         'MarkerEdgeColor',[0.25,0.25,0.25]);
+end
+if any(~valid_star_mask)
+    plot(star_u(~valid_star_mask),star_v(~valid_star_mask), ...
+        'x','Color',[0.45,0.45,0.45],'LineWidth',1.2,'MarkerSize',7);
 end
 
 hold off;
@@ -456,23 +552,82 @@ xlabel('像面 x / pixel','Color','k');
 ylabel('像面 y / pixel','Color','k');
 
 title(sprintf(['样本%d：RA=%.5f°，Dec=%.5f°，Roll=%.5f°；' ...
-    '49个圆形视场内星点数=%d'], ...
+    '有效星点=%d，原始星点=%d，无效星点=%d'], ...
     selected_index, ...
     selected_attitude_deg(1), ...
     selected_attitude_deg(2), ...
     selected_attitude_deg(3), ...
-    selected_star_data.total_star_count), ...
+    selected_star_data.valid_total_star_count, ...
+    selected_star_data.total_star_count, ...
+    selected_star_data.invalid_star_count), ...
     'Color','k','FontSize',11,'Interpreter','none');
 
-% 注意：本程序不调用save、saveas或exportgraphics。
-% 图像只在MATLAB窗口中显示，不会保存到本地。
+%% 10. 在640×512后端像素平面中显示所有有效星点，并标注所属视场编号
+valid_star_mask = selected_star_data.pixel_valid;
+valid_pixel_x = selected_star_data.pixel_x(valid_star_mask);
+valid_pixel_y = selected_star_data.pixel_y(valid_star_mask);
+valid_star_mag = selected_star_data.magnitude(valid_star_mask);
+valid_star_field_id = selected_star_data.field_id(valid_star_mask);
+
+detector_image_now = render_detector_star_map_h4( ...
+    valid_pixel_x,valid_pixel_y,valid_star_mag, ...
+    detector_width_px,detector_height_px,psf_sigma_px);
+
+figure( ...
+    'Name',sprintf('Star data on 640x512 detector - Sample %d',selected_index), ...
+    'NumberTitle','off', ...
+    'Color','w', ...
+    'Position',[180,120,1000,760]);
+
+imagesc(1:detector_width_px,1:detector_height_px,detector_image_now);
+axis image;
+set(gca,'YDir','reverse', ...
+    'XLim',[0.5,detector_width_px+0.5], ...
+    'YLim',[0.5,detector_height_px+0.5], ...
+    'Color','w','XColor','k','YColor','k','FontSize',10);
+colormap(gca,gray(256));
+caxis([0,255]);
+hold on;
+
+% 标记星点中心，并在每颗星旁标注其所属微视场编号
+if ~isempty(valid_pixel_x)
+    scatter(valid_pixel_x,valid_pixel_y,22, ...
+        [0.90,0.30,0.05],'filled', ...
+        'MarkerEdgeColor',[0.15,0.15,0.15]);
+
+    for star_index = 1:numel(valid_pixel_x)
+        text(valid_pixel_x(star_index)+5, ...
+            valid_pixel_y(star_index)-5, ...
+            sprintf('%d',valid_star_field_id(star_index)), ...
+            'Color',[0.00,0.25,0.80], ...
+            'FontSize',9, ...
+            'FontWeight','bold', ...
+            'HorizontalAlignment','left', ...
+            'VerticalAlignment','middle', ...
+            'Clipping','on');
+    end
+end
+
+hold off;
+xlabel('像素列 x / pixel','Color','k');
+ylabel('像素行 y / pixel','Color','k');
+title(sprintf(['样本%d：640×512后端像素平面；有效星点数=%d；' ...
+    '每颗星旁标注所属微视场编号'], ...
+    selected_index,selected_star_data.valid_total_star_count), ...
+    'Color','k','FontSize',11,'Interpreter','none');
+
+% 两幅图像均仅显示在MATLAB窗口中，不进行本地保存。
 
 fprintf('\n当前显示姿态编号：%d\n',selected_index);
 fprintf('RA   = %.8f deg\n',selected_attitude_deg(1));
 fprintf('Dec  = %.8f deg\n',selected_attitude_deg(2));
 fprintf('Roll = %.8f deg\n',selected_attitude_deg(3));
-fprintf('49个圆形视场内星点总数：%d\n', ...
+fprintf('圆形视场内原始星点数：%d\n', ...
     selected_star_data.total_star_count);
+fprintf('像素平面内有效星点数：%d\n', ...
+    selected_star_data.valid_total_star_count);
+fprintf('像素平面内无效星点数：%d\n', ...
+    selected_star_data.invalid_star_count);
 
 %% ========================================================================
 % 局部函数
@@ -507,6 +662,186 @@ camera_y = cross(camera_z,camera_x);
 camera_y = camera_y/norm(camera_y);
 
 R = [camera_x';camera_y';camera_z'];
+end
+
+function [pixel_x,pixel_y] = project_stars_to_micro_fov_pixels_h4( ...
+    camera_vectors,star_field_id,field_center_x_mm,field_center_y_mm, ...
+    front_focal_length_mm,system_focal_length_mm,pixel_size_mm, ...
+    center_x_px,center_y_px)
+% 将前端相机坐标系中的星方向，转换为对应微视场后端像素平面坐标。
+% 每个微视场中心对应自身局部坐标系的光轴，像素中心为(center_x_px,center_y_px)。
+star_count = size(camera_vectors,2);
+pixel_x = nan(star_count,1);
+pixel_y = nan(star_count,1);
+
+if star_count == 0
+    return;
+end
+
+global_x_axis = [1;0;0];
+unique_field_id = unique(star_field_id(:))';
+
+for field_id_now = unique_field_id
+    star_indices = find(star_field_id == field_id_now);
+
+    % 该微视场中心在前端相机坐标系中的视轴方向
+    field_axis = [ ...
+        -field_center_x_mm(field_id_now)/front_focal_length_mm; ...
+         field_center_y_mm(field_id_now)/front_focal_length_mm; ...
+         1];
+    field_axis = field_axis/norm(field_axis);
+
+    % 将前端相机x轴投影到微视场切平面，定义局部横向轴
+    local_x_axis = global_x_axis- ...
+        dot(global_x_axis,field_axis)*field_axis;
+    local_x_axis = local_x_axis/norm(local_x_axis);
+
+    % 构造右手局部坐标系，中心视轴为局部z轴
+    local_y_axis = cross(field_axis,local_x_axis);
+    local_y_axis = local_y_axis/norm(local_y_axis);
+
+    star_vectors_now = camera_vectors(:,star_indices);
+    local_x = local_x_axis'*star_vectors_now;
+    local_y = local_y_axis'*star_vectors_now;
+    local_z = field_axis'*star_vectors_now;
+
+    in_front = local_z > eps;
+    if any(in_front)
+        local_image_x_mm = -system_focal_length_mm* ...
+            local_x(in_front)./local_z(in_front);
+        local_image_y_mm = system_focal_length_mm* ...
+            local_y(in_front)./local_z(in_front);
+
+        pixel_x(star_indices(in_front)) = ...
+            center_x_px+local_image_x_mm/pixel_size_mm;
+        pixel_y(star_indices(in_front)) = ...
+            center_y_px-local_image_y_mm/pixel_size_mm;
+    end
+end
+end
+
+function image_out = render_detector_star_map_h4( ...
+    pixel_x,pixel_y,magnitude,image_width_px,image_height_px,psf_sigma_px)
+% 在640×512像素平面生成白底星图，仅供显示，不写入本地文件。
+image_double = 255*ones(image_height_px,image_width_px);
+
+if isempty(pixel_x)
+    image_out = uint8(image_double);
+    return;
+end
+
+pixel_x = double(pixel_x(:));
+pixel_y = double(pixel_y(:));
+magnitude = double(magnitude(:));
+
+relative_flux = 10.^(-0.4*(magnitude-min(magnitude)));
+relative_flux = relative_flux/max(relative_flux);
+amplitude = 220*relative_flux;
+radius = max(2,ceil(3*psf_sigma_px));
+
+for k = 1:numel(pixel_x)
+    x0 = round(pixel_x(k));
+    y0 = round(pixel_y(k));
+
+    x1 = max(1,x0-radius);
+    x2 = min(image_width_px,x0+radius);
+    y1 = max(1,y0-radius);
+    y2 = min(image_height_px,y0+radius);
+
+    [dx,dy] = meshgrid((x1-x0):(x2-x0),(y1-y0):(y2-y0));
+    psf = amplitude(k)*exp( ...
+        -(dx.^2+dy.^2)/(2*psf_sigma_px^2));
+
+    image_double(y1:y2,x1:x2) = max( ...
+        0,image_double(y1:y2,x1:x2)-psf);
+end
+
+image_out = uint8(round(image_double));
+end
+
+function write_star_data_script_h4( ...
+    file_path,attitude_all_rad,attitude_all_deg, ...
+    field_star_count_all,total_star_count, ...
+    raw_field_star_count_all,raw_total_star_count_all, ...
+    invalid_star_count_all,star_data, ...
+    grid_size,field_fov_deg,field_pitch_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    detector_pixel_size_um,detector_width_px,detector_height_px, ...
+    detector_center_x_px,detector_center_y_px, ...
+    attempt_count,random_seed)
+% 将完整数据写成可直接运行的MATLAB .m脚本。
+fid = fopen(file_path,'w');
+if fid < 0
+    error('无法创建数据文件：%s',file_path);
+end
+
+try
+    fprintf(fid,'%% 自动生成的H4星点数据文件。运行本文件即可载入变量。\n');
+    fprintf(fid,'%% 数据由Get_star_data_in_H4.m生成。\n\n');
+    fprintf(fid,'Star_data_H4_1205 = struct();\n');
+    fprintf(fid,'Star_data_H4_1205.parameters = struct();\n');
+    fprintf(fid,'Star_data_H4_1205.parameters.grid_size = %d;\n',grid_size);
+    fprintf(fid,'Star_data_H4_1205.parameters.field_fov_deg = %.15g;\n',field_fov_deg);
+    fprintf(fid,'Star_data_H4_1205.parameters.field_pitch_mm = %.15g;\n',field_pitch_mm);
+    fprintf(fid,'Star_data_H4_1205.parameters.front_focal_length_mm = %.15g;\n',front_focal_length_mm);
+    fprintf(fid,'Star_data_H4_1205.parameters.system_focal_length_mm = %.15g;\n',system_focal_length_mm);
+    fprintf(fid,'Star_data_H4_1205.parameters.detector_pixel_size_um = %.15g;\n',detector_pixel_size_um);
+    fprintf(fid,'Star_data_H4_1205.parameters.detector_width_px = %d;\n',detector_width_px);
+    fprintf(fid,'Star_data_H4_1205.parameters.detector_height_px = %d;\n',detector_height_px);
+    fprintf(fid,'Star_data_H4_1205.parameters.detector_center_px = [%d %d];\n',detector_center_x_px,detector_center_y_px);
+    fprintf(fid,'Star_data_H4_1205.generation.attempt_count = %d;\n',attempt_count);
+    fprintf(fid,'Star_data_H4_1205.generation.random_seed = %d;\n',random_seed);
+    fprintf(fid,'\n');
+
+    write_assignment_h4(fid,'Star_data_H4_1205.attitude_all_rad',attitude_all_rad);
+    write_assignment_h4(fid,'Star_data_H4_1205.attitude_all_deg',attitude_all_deg);
+    write_assignment_h4(fid,'Star_data_H4_1205.field_star_count_all',field_star_count_all);
+    write_assignment_h4(fid,'Star_data_H4_1205.total_star_count',total_star_count);
+    write_assignment_h4(fid,'Star_data_H4_1205.raw_field_star_count_all',raw_field_star_count_all);
+    write_assignment_h4(fid,'Star_data_H4_1205.raw_total_star_count',raw_total_star_count_all);
+    write_assignment_h4(fid,'Star_data_H4_1205.invalid_star_count',invalid_star_count_all);
+
+    fprintf(fid,'Star_data_H4_1205.star_data = cell(%d,1);\n',numel(star_data));
+
+    for sample_index = 1:numel(star_data)
+        sample = star_data{sample_index};
+        base = sprintf('Star_data_H4_1205.star_data{%d}',sample_index);
+
+        fprintf(fid,'%s = struct();\n',base);
+        write_assignment_h4(fid,[base '.attitude_rad'],attitude_all_rad(sample_index,:));
+        write_assignment_h4(fid,[base '.attitude_deg'],attitude_all_deg(sample_index,:));
+
+        fields_to_write = { ...
+            'catalog_index','magnitude','x_mm','y_mm','field_id', ...
+            'field_star_count','total_star_count','pixel_x','pixel_y', ...
+            'pixel_valid','valid_field_star_count','valid_total_star_count', ...
+            'invalid_star_count'};
+
+        for field_index = 1:numel(fields_to_write)
+            field_name = fields_to_write{field_index};
+            write_assignment_h4(fid,[base '.' field_name],sample.(field_name));
+        end
+    end
+
+    fprintf(fid,'\n%% 字段说明：pixel_valid为有效像素坐标标志；\n');
+    fprintf(fid,'%% field_star_count和total_star_count为原始圆形视场计数；\n');
+    fprintf(fid,'%% valid_field_star_count和valid_total_star_count为有效像素星点计数。\n');
+catch write_error
+    fclose(fid);
+    rethrow(write_error);
+end
+
+fclose(fid);
+end
+
+function write_assignment_h4(fid,variable_name,value)
+% 将数值或逻辑数组写成MATLAB脚本赋值语句。
+if islogical(value)
+    value_text = ['logical(' mat2str(double(value),15) ')'];
+else
+    value_text = mat2str(value,15);
+end
+fprintf(fid,'%s = %s;\n',variable_name,value_text);
 end
 
 function index = build_catalog_index_h4(catalog_vector,step_deg)
