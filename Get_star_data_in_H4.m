@@ -835,13 +835,34 @@ fclose(fid);
 end
 
 function write_assignment_h4(fid,variable_name,value)
-% 将数值或逻辑数组写成MATLAB脚本赋值语句。
-if islogical(value)
-    value_text = ['logical(' mat2str(double(value),15) ')'];
-else
-    value_text = mat2str(value,15);
+% 将数值或逻辑数组按矩阵逐行写入MATLAB脚本，避免产生超长代码行。
+if isempty(value)
+    fprintf(fid,'%s = [];\n',variable_name);
+    return;
 end
-fprintf(fid,'%s = %s;\n',variable_name,value_text);
+
+if isscalar(value)
+    if islogical(value)
+        fprintf(fid,'%s = logical(%d);\n',variable_name,value);
+    else
+        fprintf(fid,'%s = %.15g;\n',variable_name,value);
+    end
+    return;
+end
+
+if islogical(value)
+    fprintf(fid,'%s = logical([\n',variable_name);
+else
+    fprintf(fid,'%s = [\n',variable_name);
+end
+
+value_double = double(value);
+for row_index = 1:size(value_double,1)
+    fprintf(fid,'    ');
+    fprintf(fid,'%.15g ',value_double(row_index,:));
+    fprintf(fid,';\n');
+end
+fprintf(fid,']);\n');
 end
 
 function index = build_catalog_index_h4(catalog_vector,step_deg)
