@@ -121,8 +121,9 @@ fprintf('============================================================\n');
 
 subcatalog_count = size(SubCatalog,1);
 
-if max(SubPairLib(:,1:2),[],'all') > subcatalog_count || ...
-        min(SubPairLib(:,1:2),[],'all') < 1
+pair_index_values = SubPairLib(:,1:2);
+if max(pair_index_values(:)) > subcatalog_count || ...
+        min(pair_index_values(:)) < 1
     error(['SubPairLib中的星表索引超出SubCatalog范围。' ...
         '请检查配对库与SubCatalog是否来自同一星表及相同行顺序。']);
 end
@@ -499,6 +500,10 @@ atti_test_result_1209.recognized_observation_index = recognized_observation_inde
 atti_test_result_1209.recognized_catalog_index = recognized_catalog_index;
 atti_test_result_1209.estimated_rotation_matrix = estimated_rotation_matrix;
 atti_test_result_1209.estimated_quaternion = estimated_quaternion;
+atti_test_result_1209.pair_library_source = pair_library_source;
+atti_test_result_1209.pair_lut_source = pair_lut_source;
+atti_test_result_1209.subcatalog_source = subcatalog_source;
+atti_test_result_1209.catalog_row_map = catalog_row_map;
 
 fprintf('\n结果变量atti_test_result_1209已保留在工作区。\n');
 fprintf('姿态误差曲线已生成；本程序不保存图像或结果文件。\n');
