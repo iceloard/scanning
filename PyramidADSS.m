@@ -23,10 +23,10 @@ function [Iden,info] = PyramidADSS(StarList,GlobalCatalog,catalogSearcher,option
 %   options (optional):
 %       lambda_deg                 default 0.02
 %       bin_tolerance              default 3
-%       magnitude_tolerance        default 0.50
-%       max_anchor_candidates      default 100000
-%       max_candidates             default 10000
-%       anchor_batch_size          default 512
+%       magnitude_tolerance        default 0.05
+%       max_anchor_candidates      default 50000
+%       max_candidates             default 1000
+%       anchor_batch_size          default 1024
 %
 % Outputs
 %   Iden:
@@ -84,10 +84,10 @@ end
 %% 2. Read parameters
 lambda_deg = get_option_pyramid(options,'lambda_deg',0.02);
 bin_tolerance = get_option_pyramid(options,'bin_tolerance',3);
-magnitude_tolerance = get_option_pyramid(options,'magnitude_tolerance',0.50);
-max_anchor_candidates = get_option_pyramid(options,'max_anchor_candidates',100000);
-max_candidates = get_option_pyramid(options,'max_candidates',10000);
-anchor_batch_size = get_option_pyramid(options,'anchor_batch_size',512);
+magnitude_tolerance = get_option_pyramid(options,'magnitude_tolerance',0.05);
+max_anchor_candidates = get_option_pyramid(options,'max_anchor_candidates',50000);
+max_candidates = get_option_pyramid(options,'max_candidates',1000);
+anchor_batch_size = get_option_pyramid(options,'anchor_batch_size',1024);
 
 angle_tolerance_deg = lambda_deg*(bin_tolerance+1);
 
