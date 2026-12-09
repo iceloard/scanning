@@ -45,10 +45,12 @@ front_focal_length_mm = 300.83;
 pyramid_options = struct();
 pyramid_options.lambda_deg = 0.02;
 pyramid_options.bin_tolerance = 3;
-pyramid_options.magnitude_tolerance = 0.50;
-pyramid_options.max_anchor_candidates = 100000;
-pyramid_options.max_candidates = 10000;
-pyramid_options.anchor_batch_size = 512;
+% 当前Star_data由星表直接投影生成，星等与星表值相同；0.05用于快速预筛选。
+% 若后续加入星等测量噪声，可适当增大此门限。
+pyramid_options.magnitude_tolerance = 0.05;
+pyramid_options.max_anchor_candidates = 50000;
+pyramid_options.max_candidates = 1000;
+pyramid_options.anchor_batch_size = 1024;
 
 % 姿态预测后补充其他观测星的门限
 extension_angle_tolerance_deg = 0.15;
@@ -625,7 +627,7 @@ for observation_index = 1:numel(other_obs_index)
 
     angular_errors = 2*asind(min(1,candidate_distances/2));
     magnitude_errors = abs( ...
-        catalog_mag(candidate_ids)-magnitude_all(obs_id));
+        catalog_mag(candidate_ids(:))'-magnitude_all(obs_id));
 
     valid_candidate = angular_errors <= angle_tolerance_deg & ...
         magnitude_errors <= magnitude_tolerance & ...
