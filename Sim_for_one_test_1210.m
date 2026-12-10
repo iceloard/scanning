@@ -29,8 +29,9 @@ close all;
 %   空视场预测星数以及第一步筛选后的候选姿态。
 %
 % 显示设置：
-%   start_show_num和end_show_num指定筛选后候选序号范围；
-%   对应的49微视场重投影图仅显示在MATLAB图窗中，不保存图片文件。
+%   start_show_num和end_show_num指定筛选前的原始候选姿态编号范围；
+%   无论候选姿态最终被保留还是排除，均显示其49微视场重投影图，
+%   以便人工检查空视场筛选是否误删可行候选。图像不保存到本地。
 %
 % 注意：
 %   本程序只做基于空视场的第一步筛选，不使用后续视场的观测信息，
@@ -39,9 +40,9 @@ close all;
 
 %% 1. 用户设置
 att_num_test = 1;             % 测试第几组姿态，可修改为1～1000
-start_show_num = 1;            % 显示筛选后第几个候选姿态
-end_show_num = 10;             % 显示筛选后到第几个候选姿态
-save_result_mat = true;        % 是否将本次第一步筛选结果另存为MAT文件
+start_show_num = 1;            % 显示原始候选姿态的起始编号
+end_show_num = 10;              % 显示原始候选姿态的结束编号
+save_result_mat = true;         % 保存筛选结果；若文件已存在则直接覆盖
 
 % 重投影图像显示参数：与Get_star_data_in_H4.m保持一致
 full_fov_deg = 7.0;
