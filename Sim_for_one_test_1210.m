@@ -28,6 +28,10 @@ close all;
 %   保存原始候选数、保留/排除索引、候选姿态的49视场预测星数、
 %   空视场预测星数以及第一步筛选后的候选姿态。
 %
+% 显示设置：
+%   start_show_num和end_show_num指定筛选后候选序号范围；
+%   对应的49微视场重投影图仅显示在MATLAB图窗中，不保存图片文件。
+%
 % 注意：
 %   本程序只做基于空视场的第一步筛选，不使用后续视场的观测信息，
 %   不进行候选姿态精度排序，也不在本步骤中选择唯一姿态。
@@ -100,6 +104,15 @@ if ~isscalar(att_num_test) || ~isfinite(att_num_test) || ...
         fix(att_num_test) ~= att_num_test || ...
         att_num_test < 1 || att_num_test > pose_count
     error('att_num_test必须是1～%d之间的整数。',pose_count);
+end
+
+if ~isscalar(start_show_num) || ~isfinite(start_show_num) || ...
+        fix(start_show_num) ~= start_show_num || start_show_num < 1
+    error('start_show_num必须为大于或等于1的整数。');
+end
+if ~isscalar(end_show_num) || ~isfinite(end_show_num) || ...
+        fix(end_show_num) ~= end_show_num || end_show_num < start_show_num
+    error('end_show_num必须为不小于start_show_num的整数。');
 end
 
 pose_result = two_star_candidate_results{att_num_test};
@@ -252,7 +265,6 @@ valid_catalog_row = all(isfinite(twoMASS_list_raw(:,1:4)),2);
 twoMASS_list = twoMASS_list_raw(valid_catalog_row,1:4);
 catalog_vectors = normalize_rows_one_test_1210( ...
     twoMASS_list(:,2:4));
-catalog_count = size(catalog_vectors,1);
 
 
 %% 7. 建立星表空间索引，加速每个候选姿态的星点预测
@@ -313,8 +325,6 @@ candidate_first_conflicting_empty_field_id = ...
     nan(original_candidate_count,1);
 
 % 保存每个候选姿态在空视场中的星点数，不使用真实星点编号进行筛选。
-progress_step = max(1,ceil(original_candidate_count/20));
-
 for candidate_index = 1:original_candidate_count
 
     R_candidate = candidate_rotation_matrix(:,:,candidate_index);
@@ -500,15 +510,6 @@ end
 
 
 %% 15. 显示指定范围内筛选后候选姿态的49微视场重投影图像
-if ~isscalar(start_show_num) || ~isfinite(start_show_num) || ...
-        fix(start_show_num) ~= start_show_num || start_show_num < 1
-    error('start_show_num必须为大于或等于1的整数。');
-end
-if ~isscalar(end_show_num) || ~isfinite(end_show_num) || ...
-        fix(end_show_num) ~= end_show_num || end_show_num < start_show_num
-    error('end_show_num必须为不小于start_show_num的整数。');
-end
-
 full_half_width_mm = front_focal_length_mm*tand(full_fov_deg/2);
 
 if surviving_candidate_count > 0 && ...
