@@ -62,6 +62,22 @@ catalog_file_name = '2Mass_uniform_H4_IN10_20260706.mat';
 output_mat_file = fullfile(root_dir, ...
     sprintf('Sim_for_one_test_1210_result_att%d.mat',att_num_test));
 
+% 若同一姿态组的结果文件已存在，自动递增_run编号另存；
+% 不覆盖、不删除此前生成的任何MAT文件。
+if save_result_mat && exist(output_mat_file,'file') == 2
+    [output_folder,output_name,output_ext] = fileparts(output_mat_file);
+    run_index = 1;
+    while true
+        candidate_output_file = fullfile(output_folder, ...
+            sprintf('%s_run%d%s',output_name,run_index,output_ext));
+        if exist(candidate_output_file,'file') ~= 2
+            output_mat_file = candidate_output_file;
+            break;
+        end
+        run_index = run_index+1;
+    end
+end
+
 %% 2. 读取双星候选结果及带噪星点数据
 candidate_mat_file = locate_file_one_test_1210( ...
     candidate_mat_name,root_dir);
@@ -486,11 +502,6 @@ first_stage_filter_result.filter_description = [ ...
     'detector-valid stars in any previously scanned empty micro-FOV.'];
 
 if save_result_mat
-    if exist(output_mat_file,'file') == 2
-        error(['结果文件已经存在，为避免覆盖已有数据，程序停止保存：\n%s\n' ...
-            '如需另存，请修改output_mat_file。'],output_mat_file);
-    end
-
     save(output_mat_file, ...
         'att_num_test', ...
         'selected_fields', ...
