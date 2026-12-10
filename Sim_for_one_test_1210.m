@@ -263,6 +263,9 @@ end
 % 与Get_star_data_in_H4.m和GET_atti_in_2_star.m保持相同的星表行筛选。
 valid_catalog_row = all(isfinite(twoMASS_list_raw(:,1:4)),2);
 twoMASS_list = twoMASS_list_raw(valid_catalog_row,1:4);
+
+% 星表第一列为星等，必须与筛选后的方向矢量保持相同索引。
+catalog_mag = twoMASS_list(:,1);
 catalog_vectors = normalize_rows_one_test_1210( ...
     twoMASS_list(:,2:4));
 
