@@ -1,4 +1,5 @@
 clc;
+clear;
 close all;
 
 %% Sim_for_one_test_1210

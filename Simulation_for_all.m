@@ -1,10 +1,32 @@
-%% Simulation_for_all  三档质心定位噪声下的49视场连续选通仿真
-% 先运行 GET_atti_in_2_star.m。需要 Statistics and Machine Learning Toolbox。
-% 读取原始坐标，重新加噪、搜索双星和执行空场筛选，不读取旧的带噪候选。
-% 输出一个MAT，内含三个结构体。cases(k).gain 和 .serial 保存两种策略的结果。
-% final_deg 为 [RA Dec Roll]，非唯一时为 NaN，所有剩余姿态见 candidate_deg。
-% 每轮 history 列为 [视场编号,信息增益bit,新增星数,剩余候选数,下一场,处理ms]。
-% 计时均为计算时间，不含硬件曝光、读出、切换。无绘图。
+clc;
+clear;
+close all;
+
+%% Simulation_for_all
+% =========================================================================
+% 对同一批1000组姿态分别施加0.5、1.0、1.5像素质心噪声，比较增益选通与顺序扫描。
+%
+% 输入与准备
+%   先运行 GET_atti_in_2_star.m 生成 GET_atti_in_2_star_candidates.mat。
+%   本程序读取其中的原始星点和真实姿态，使用完整H4星表建立星对角距索引。
+%
+% 处理流程
+%   1. 对三档噪声使用相同的标准正态样本，分别从原始坐标加噪并反算毫米位移。
+%   2. 取前两个非空视场中的跨场星对，按当前噪声确定角距门限，重新生成候选。
+%   3. 用已扫描的空视场筛选候选。如初始视场含额外星点，则继续匹配并去重。
+%   4. 从同一初始状态分别按最大信息增益和视场编号顺序继续选通。
+%   5. 候选唯一、候选全部排除、累计至少4颗星或无剩余视场时停止。
+%   6. 与真值对比，统计识别正确率、姿态误差、计算时间和视场开启次数。
+%
+% 输出
+%   Simulation_for_all_results.mat 已存在时，新结果文件名会附加时间戳。
+%   result_05px、result_10px、result_15px 分别保存三档噪声下的结果。
+%   cases 保存各组明细，comparison 为逐组对比表，summary 汇总当前噪声的结果。
+%   history 各列为视场编号、增益、新增星数、剩余候选数、下一视场和处理时间（ms）。
+%   batch_summary 汇总全部测试的耗时。运行 img_for_simulation_for_all.m 可查看图像。
+% =========================================================================
+
+%% 1. 参数设置
 batch_clock = tic;
 root_dir = fileparts(mfilename('fullpath'));
 if isempty(root_dir), root_dir = pwd; end
