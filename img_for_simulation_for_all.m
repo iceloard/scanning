@@ -4,17 +4,21 @@ close all;
 
 %% img_for_simulation_for_all
 % =========================================================================
-% 读取三档质心噪声的仿真结果，用三个独立的 Figure 窗口比较视场开启数量和耗时。
+% 读取三档质心噪声的仿真结果，保留原有三图，新版结果另显示三种策略的对比。
 %
 % 输入与准备
-%   先运行 Simulation_for_all.m 生成 Simulation_for_all_results.mat。
-%   若使用带时间戳的结果文件，请将 result_name 改为对应文件名。
+%   默认优先读取 Simulation_for_all_results_new1.mat，找不到时读取原版结果。
+%   指定 result_name 可手动选择旧版或带时间戳的结果文件。
 %
 % 处理流程
 %   1. 按原始姿态编号排列0.5、1.0、1.5像素三档噪声的数据。
 %   2. 图1以同条件顺序扫描次数减去增益选通次数，正值表示少开，负值表示多开。
 %   3. 图2显示从双星候选搜索至姿态认定的总计算时间，单位为毫秒。
 %   4. 图3按检出新星且继续选场的轮次统计平均耗时，排除终止轮。
+%
+%   5. 新版图4对比正确率、共同正确样本的追加开启数、第三星获取次数及计算时间。
+%   6. 新版图5显示相对原二元增益及顺序扫描少开、持平、多开的比例。
+%      图4和图5采用仿真保存的配对统计，不受 correct_only 设置影响。
 %
 % 显示设置
 %   correct_only 默认为 true。图1要求两种方法均识别正确，图2要求增益法识别正确。
@@ -23,19 +27,26 @@ close all;
 % =========================================================================
 
 %% 1. 参数设置
-result_name = 'Simulation_for_all_results.mat';
+result_name = '';  % 空值自动选择
 correct_only = true;  % false 时也纳入得到唯一姿态但匹配错误的组
 root_dir = fileparts(mfilename('fullpath'));
-result_file = fullfile(root_dir,result_name);
-if ~isfile(result_file)
-    result_file = fullfile(pwd,result_name);
+if isempty(result_name)
+    candidates = {'Simulation_for_all_results_new1.mat','Simulation_for_all_results.mat'};
+else
+    candidates = {result_name};
 end
-if ~isfile(result_file)
-    result_file = which(result_name);
+result_file = '';
+for i = 1:numel(candidates)
+    paths = {fullfile(root_dir,candidates{i}),fullfile(pwd,candidates{i}),which(candidates{i})};
+    for k = 1:numel(paths)
+        if ~isempty(paths{k}) && isfile(paths{k})
+            result_file = paths{k};
+            break;
+        end
+    end
+    if ~isempty(result_file), break; end
 end
-if isempty(result_file) || ~isfile(result_file)
-    error('未找到 %s。请检查脚本目录、当前目录或修改 result_name。',result_name);
-end
+assert(~isempty(result_file),'未找到仿真结果，请核对 result_name 和脚本目录。');
 names = {'result_05px','result_10px','result_15px'};
 data = load(result_file,names{:});
 colors = [0.00 0.38 0.72; 0.86 0.32 0.03; 0.05 0.56 0.38];
@@ -123,6 +134,71 @@ for j = 1:3
     end
     text(ax,j,y+0.025*top,str,'HorizontalAlignment','center', ...
         'VerticalAlignment','bottom','FontSize',11);
+end
+
+%% 图4及图5 新旧增益与同条件顺序扫描的配对比较
+if all(cellfun(@(key) isfield(data.(key),'paired'),names))
+    stats = cell(1,3);
+    for j = 1:3
+        stats{j} = data.(names{j}).paired;
+    end
+    stats = [stats{:}];
+    values = {vertcat(stats.success_pct),vertcat(stats.mean_additional), ...
+        vertcat(stats.mean_third),vertcat(stats.mean_compute_ms)};
+    n = [stats.common_n];
+    m = arrayfun(@(d) nnz(d.third_mask),stats);
+    heads = {'全部样本的唯一正确识别率', ...
+        sprintf('共同正确样本的追加开启数（n = %d / %d / %d）',n), ...
+        sprintf('从两星到第三星的追加开启数（n = %d / %d / %d）',m), ...
+        '全部样本的平均计算时间（含共享初始化）'};
+    units = {'正确率（%）','平均开启数量（个）','平均开启数量（个）','时间（ms）'};
+    method_colors = [0.09 0.49 0.47;0.49 0.33 0.69;0.46 0.51 0.57];
+    fig_compare = figure('Name','三种选通策略对比','NumberTitle','off', ...
+        'Color','w','Position',[80 80 1180 720]);
+    for k = 1:4
+        ax = subplot(2,2,k);
+        bars = bar(ax,1:3,values{k},'grouped','EdgeColor','none');
+        for u = 1:3
+            bars(u).FaceColor = method_colors(u,:);
+        end
+        set(ax,'XTick',1:3,'XTickLabel',labels,'YGrid','on','Box','off');
+        title(ax,heads{k});
+        ylabel(ax,units{k});
+        if k==1, ylim(ax,[0 105]); end
+        if ~any(isfinite(values{k}(:)))
+            text(ax,0.5,0.5,'无共同有效样本','Units','normalized','HorizontalAlignment','center');
+        end
+        legend(ax,bars,stats(1).methods,'Location','southoutside','Orientation','horizontal','Box','off');
+    end
+    fig_rates = figure('Name','位置增益的开启次数对比','NumberTitle','off', ...
+        'Color','w','Position',[110 150 1100 460]);
+    for k = 1:2
+        ax = subplot(1,2,k);
+        rates = nan(3,3);
+        for j = 1:3
+            rates(j,:) = stats(j).win_tie_loss_pct(k,:);
+        end
+        bars = bar(ax,1:3,rates,'stacked','EdgeColor','none');
+        bars(1).FaceColor = [0.07 0.53 0.44];
+        bars(2).FaceColor = [0.77 0.80 0.84];
+        bars(3).FaceColor = [0.86 0.36 0.17];
+        set(ax,'XTick',1:3,'XTickLabel',labels,'YLim',[0 100],'Box','off');
+        ylabel(ax,'共同正确样本占比（%）');
+        title(ax,['位置增益相对' stats(1).methods{k+1}]);
+        legend(ax,bars,{'少开','持平','多开'},'Location','southoutside','Orientation','horizontal','Box','off');
+        for j = 1:3
+            if n(j)==0
+                text(ax,j,50,'无样本','HorizontalAlignment','center');
+            else
+                for u = 1:3
+                    if rates(j,u)>=7
+                        text(ax,j,sum(rates(j,1:u))-rates(j,u)/2,sprintf('%.1f%%',rates(j,u)), ...
+                            'HorizontalAlignment','center','Color','k');
+                    end
+                end
+            end
+        end
+    end
 end
 
 function fig = draw_series(series,key,colors,labels,heading,detail,unit,zero_line)
