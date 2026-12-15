@@ -305,10 +305,15 @@ end
 
 function [p_hit,cache] = project_set(R_set,projection_args,response)
 N = size(R_set,3);
-field_center_x_mm = projection_args{6};
-field_center_y_mm = projection_args{7};
-field_radius_mm = projection_args{8};
+% projection_args 不含旋转矩阵 R，第5、6项为中心坐标，第7项为圆形视场半径。
+field_center_x_mm = projection_args{5};
+field_center_y_mm = projection_args{6};
+field_radius_mm = projection_args{7};
 field_count = numel(field_center_x_mm);
+assert(isequal(size(field_center_x_mm),[49 1]) && ...
+    isequal(size(field_center_y_mm),[49 1]) && ...
+    isscalar(field_radius_mm) && isfinite(field_radius_mm) && field_radius_mm>0, ...
+    '投影参数错误：需要49个视场的中心坐标和一个正的视场半径。');
 mag50 = response(1);
 mag_scale = response(2);
 edge_start = response(3);
