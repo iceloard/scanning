@@ -1,6 +1,9 @@
 %% 空场筛选后的选通视场增益测试（先运行 Sim_for_one_test_1210.m）
 % 只读输入，仅在工作区保留结果并显示真实星图。需 Statistics and Machine Learning Toolbox。
-% 候选按 filtered_pose_result 中的顺序排列，original_id 对应筛选前编号。
+% 逐场回放，初始按两颗星处理。original_id 为筛选前编号。
+stop_count = 4;
+gate_px = 2.5;  % 联合定姿后各星最大方向残差（等效像素），默认按0.5 px噪声留余量。
+hard_empty = true; % 与1210一致。存在漏检时可改为false，空场仅更新权重。
 root_dir = fileparts(mfilename('fullpath'));
 if isempty(root_dir), root_dir = pwd; end
 result_name = 'Sim_for_one_test_1210_result_att1.mat';
@@ -97,14 +100,225 @@ projection_args = {catalog_vectors,catalog_mag,catalog_searcher, ...
     system_focal_length_mm,pixel_size_mm,detector_center_px, ...
     detector_width_px,detector_height_px,grid_size};
 
-%% 逐候选重投影。仅用有效像素，星等与边缘系数共同近似单星有效检出率
+%% 仿真输入准备（不计时）。真值仅用于绘图和缺少带噪文件时生成观测。
+true_attitude_deg = double(stage.true_attitude_deg);
+R_true = attitude_to_rotation_h4(deg2rad(true_attitude_deg));
+[true_counts,true_stars] = predict_catalog_field_occupancy_1210(R_true,projection_args{:});
+obs0 = double(stage.observed_star_table); % [原始星点编号, 视场, x, y]
+obs_file = locate_file_one_test_1210('GET_atti_in_2_star_candidates.mat',root_dir,true);
+if ~isempty(obs_file)
+    src = load(obs_file,'noisy_star_data','attitude_all_deg');
+    k = stage.att_num_test;
+    sample = src.noisy_star_data{k};
+    replay = [double(sample.field_id(:)),double(sample.pixel_x_noisy(:)),double(sample.pixel_y_noisy(:))];
+    assert(isequaln(double(src.attitude_all_deg(k,:)),true_attitude_deg(:)') && ...
+        isequaln(replay(obs0(:,1),:),obs0(:,2:4)), ...
+        '双星文件与1210结果不是同一批观测，请使用同一批数据。');
+    replay = replay(logical(sample.pixel_valid_after_noise(:)),:);
+    fprintf('后续观测采用双星文件中的带噪星点。\n');
+else
+    replay = [true_stars.field_id,true_stars.pixel_x,true_stars.pixel_y];
+    replay = replay(true_stars.pixel_valid,:);
+    fprintf('未找到双星文件，后续采用真实姿态投影的无噪声有效星点。\n');
+end
+ray_args = {field_center_x_mm,field_center_y_mm,front_focal_length_mm, ...
+    system_focal_length_mm,pixel_size_mm,detector_center_px};
+response = [mag50,mag_scale,edge_start,edge_floor];
+gate_chord = 2*sin(atan(gate_px*pixel_size_mm/system_focal_length_mm)/2);
+star_count = size(obs0,1);
+if star_count~=2
+    error('本测试要求初始观测为2颗星，当前为%d颗。',star_count);
+end
+rays = pixel_to_camera_vector_h4(obs0(:,3),obs0(:,4),obs0(:,2),true(2,1),ray_args{:});
+pairs = double(data.filtered_pose_result.candidate_catalog_pair);
+[ok,order] = ismember(double(data.filtered_pose_result.candidate_observed_star_data_index),obs0(:,1));
+assert(all(ok(:)) && all(order(:,1)~=order(:,2)),'初始观测星对索引不一致。');
+flip_rows = order(:,1)==2;
+pairs(flip_rows,:) = pairs(flip_rows,[2 1]);
+prior = ones(N,1)/max(1,N);
+p_hit = zeros(N,field_count);
+cache = cell(N,1);
+gain_table = table();
+next_field_id = [];
+scan_log = zeros(0,8);
+initial_ms = 0;
+initial_gain_table = table();
+if N>1 && ~isempty(remaining)
+    t0 = tic;
+    [p_hit,cache] = project_set(R_set,projection_args,response);
+    gain_table = rank_fields(prior,p_hit,remaining);
+    next_field_id = choose_field(gain_table);
+    initial_ms = toc(t0)*1000;
+    initial_gain_table = gain_table;
+    for q = 1:N
+        assert(isequal(cache{q}.valid_field_star_count, ...
+            double(stage.candidate_predicted_field_star_count(original_id(q),:)')), ...
+            '原候选%d的预测星数与1210结果不一致。',original_id(q));
+    end
+end
+fprintf('初始 %d 颗星，%d 个候选。首次投影及选场 %.3f ms。\n',star_count,N,initial_ms);
+if ~isempty(next_field_id)
+    fprintf('首先开启 %d 号视场。\n',next_field_id);
+end
+
+%% 逐场处理。计时从取得本场观测开始，截止到选出下一场或触发停止条件。
+while ~isempty(next_field_id)
+    id = next_field_id;
+    gain = gain_table.Gain_bit(1);
+    current = replay(replay(:,1)==id,:); % 仅将本场观测送入算法
+    added = size(current,1);
+    before = numel(original_id);
+    step_timer = tic;
+    remaining(remaining==id) = [];
+    star_count = star_count+added;
+    if added>0
+        new_rays = pixel_to_camera_vector_h4(current(:,2),current(:,3), ...
+            current(:,1),true(added,1),ray_args{:});
+        rays = [rays;new_rays];
+        [keep,R_set,pairs] = match_and_fit(rays,pairs,cache,id,catalog_vectors,gate_chord);
+        prior = prior(keep).*p_hit(keep,id);
+        % 即使本轮终止，也保留最终姿态的重投影结果，耗时单列。
+        [p_hit,cache] = project_set(R_set,projection_args,response);
+    else
+        % 不重新投影。严格模式按1210空场规则筛选，软模式保留漏检可能。
+        keep = true(before,1);
+        if hard_empty
+            keep = cellfun(@(s) s.valid_field_star_count(id)==0,cache);
+        end
+        prior = prior(keep).*(1-p_hit(keep,id));
+        pairs = pairs(keep,:);
+        R_set = R_set(:,:,keep);
+        cache = cache(keep);
+        p_hit = p_hit(keep,:);
+    end
+    original_id = original_id(keep);
+    N = numel(original_id);
+    if N>0
+        assert(sum(prior)>0,'观测在当前检出模型下概率为零，请检查参数。');
+        prior = prior/sum(prior);
+    end
+    next_field_id = [];
+    if N>1 && star_count<stop_count && ~isempty(remaining)
+        gain_table = rank_fields(prior,p_hit,remaining);
+        next_field_id = choose_field(gain_table);
+    end
+    elapsed_ms = 1000*toc(step_timer);
+    if isempty(next_field_id)
+        next = NaN;
+        label = '终止';
+        gain_table = table();
+    else
+        next = next_field_id;
+        label = sprintf('下一场 %d',next);
+    end
+    scan_log(end+1,:) = [id gain added star_count before N next elapsed_ms];
+    fprintf('视场 %2d | 增益 %.5f bit | 新增 %d 星，累计 %d 星 | 候选 %d -> %d | %s | %.3f ms\n', ...
+        id,gain,added,star_count,before,N,label,elapsed_ms);
+end
+
+%% 结果与计时汇总。终止轮未选择下一场，单独报告。
+scan_history = array2table(scan_log,'VariableNames', ...
+    {'FieldID','Gain_bit','NewStars','TotalStars','Before','After','NextID','Time_ms'});
+selected = isfinite(scan_log(:,7));
+hit_ms = scan_log(selected & scan_log(:,3)>0,8);
+empty_ms = scan_log(selected & scan_log(:,3)==0,8);
+print_time('检出新星：匹配、解算、重投影及选场',hit_ms);
+print_time('未检出：缓存筛选及选场',empty_ms);
+if ~isempty(scan_log)
+    fprintf('终止轮新增 %d 星，处理 %.3f ms（不计入选场均值）。\n',scan_log(end,3),scan_log(end,8));
+end
+fprintf('含终止轮的处理总计：检出 %.3f ms，未检出 %.3f ms。\n', ...
+    sum(scan_log(scan_log(:,3)>0,8)),sum(scan_log(scan_log(:,3)==0,8)));
+fprintf('后续开启 %d 个视场，累计观测 %d 颗星，计算合计 %.3f ms（含首次及终止轮）。\n', ...
+    size(scan_log,1),star_count,initial_ms+sum(scan_log(:,8)));
+remaining_attitudes = zeros(N,3);
+for q = 1:N
+    remaining_attitudes(q,:) = rotation_deg(R_set(:,:,q));
+end
+final_attitude_deg = [];
+final_R = [];
+if N==0
+    fprintf('所有候选均被排除，无法定姿。请复核空场漏检及匹配门限。\n');
+elseif N==1
+    final_attitude_deg = remaining_attitudes(1,:);
+    final_R = R_set(:,:,1);
+    fprintf('唯一候选，最终姿态（度）：\n');
+elseif star_count>=stop_count
+    fprintf('累计已达 %d 星，仍剩 %d 个候选姿态（度）：\n',stop_count,N);
+else
+    fprintf('未扫描视场已耗尽，仍剩 %d 个候选姿态（度）：\n',N);
+end
+if N>0
+    fprintf('原编号          RA           Dec          Roll\n');
+    fprintf('%6d  %12.7f  %12.7f  %12.7f\n',[original_id remaining_attitudes]');
+end
+show_true_map(true_stars,true_attitude_deg,field_count,field_center_x_mm, ...
+    field_center_y_mm,field_radius_mm,front_focal_length_mm*tand(7/2),1024,1.15,true,true);
+
+function [keep,Rout,out] = match_and_fit(rays,pairs,cache,id,V,gate)
+% 同场多星按一对一匹配逐颗扩展，联合所有观测做等权 Wahba 解算。
+% 只使用候选自己预测的星表编号，不读取模拟观测中的真实星表编号。
+n = size(pairs,1);
+m = size(rays,1);
+keep = false(n,1);
+Rout = zeros(3,3,n);
+out = zeros(n,m);
+for q = 1:n
+    s = cache{q};
+    pool = s.catalog_id(s.pixel_valid & s.field_id==id);
+    options = pairs(q,:);
+    for k = size(pairs,2)+1:m
+        expanded = zeros(0,k);
+        for a = 1:size(options,1)
+            base = options(a,:);
+            candidates = setdiff(pool,base);
+            for b = 1:numel(candidates)
+                c = candidates(b);
+                % 任意两星的弦长差不能超过两个方向残差上界之和。
+                d1 = sqrt(sum((V(base,:)-V(c,:)).^2,2));
+                d2 = sqrt(sum((rays(1:k-1,:)-rays(k,:)).^2,2));
+                if all(abs(d1-d2)<=2*gate)
+                    expanded(end+1,:) = [base c];
+                end
+            end
+        end
+        options = expanded;
+        if isempty(options), break; end
+    end
+    best = inf;
+    for a = 1:size(options,1)
+        v = V(options(a,:),:);
+        [U,~,W] = svd(rays'*v);
+        R = U*diag([1 1 sign(det(U*W'))])*W';
+        e2 = sum((rays-v*R').^2,2);
+        if max(e2)<=gate^2 && sum(e2)<best
+            best = sum(e2);
+            Rout(:,:,q) = R;
+            out(q,:) = options(a,:);
+            keep(q) = true;
+        end
+    end
+end
+Rout = Rout(:,:,keep);
+out = out(keep,:);
+end
+
+function [p_hit,cache] = project_set(R_set,projection_args,response)
+N = size(R_set,3);
+field_center_x_mm = projection_args{6};
+field_center_y_mm = projection_args{7};
+field_radius_mm = projection_args{8};
+field_count = numel(field_center_x_mm);
+mag50 = response(1);
+mag_scale = response(2);
+edge_start = response(3);
+edge_floor = response(4);
+cache = cell(N,1);
 % p_hit(q,j) = 1 - prod_i(1-P_qij)，假设各星独立检出，不计假星。
 p_hit = zeros(N,field_count);
 for q = 1:N
-    [counts,stars] = predict_catalog_field_occupancy_1210(R_set(:,:,q),projection_args{:});
-    if any(counts ~= stage.candidate_predicted_field_star_count(original_id(q),:)')
-        error('原候选 %d 重投影星数与1210结果不符，请检查星表和参数。',original_id(q));
-    end
+    [~,stars] = predict_catalog_field_occupancy_1210(R_set(:,:,q),projection_args{:});
+    cache{q} = stars;
     valid = stars.pixel_valid;
     j = stars.field_id(valid);
     if isempty(j), continue; end
@@ -115,48 +329,85 @@ for q = 1:N
     p_hit(q,:) = 1-accumarray(j,1-p,[field_count,1],@prod,1)';
 end
 
-%% 按互信息排序，假定保留的候选等概率，所有视场的开启成本一致
-fprintf('空场筛选后剩余 %d 个候选，尚有 %d 个未扫描视场。\n',N,numel(remaining));
-gain_table = table();
-next_field_id = [];
-if_hit = [];
-if_empty = [];
-prior = ones(N,1)/max(N,1);
-if N==0
-    fprintf('无剩余候选，请复核双星匹配与空场筛选中的漏检。\n');
-elseif isempty(remaining)
-    fprintf('所有视场已扫描，需利用已有星点验证姿态。\n');
-else
-    gain_table = rank_fields(prior,p_hit,remaining);
-    next_field_id = choose_field(gain_table);
-    if isempty(next_field_id)
-        fprintf('所有未扫描视场的二值增益均为零，建议用星点位置验证候选。\n');
-    else
-        fprintf('建议下一步开启 %d 号视场，增益 %.5f bit，预计检出概率 %.2f%%。\n', ...
-            next_field_id,gain_table.Gain_bit(1),100*gain_table.P_hit(1));
-        if gain_table.Gain_bit(1)<=1e-12
-            fprintf('二值观测无法进一步区分候选，按检出概率选择验证视场。\n');
-        end
-        % 两个分支只假设是否检出，尚未使用新星的实测坐标。
-        rest = remaining(remaining~=next_field_id);
-        L = p_hit(:,next_field_id);
-        if_hit = update_branch(prior,L,p_hit,rest,original_id, ...
-            '若检出星点，提取质心并与候选重投影匹配，用新增星点验证姿态');
-        if_empty = update_branch(prior,1-L,p_hit,rest,original_id, ...
-            '若未检出，按漏检概率降低预测有星的候选权重');
-    end
+
 end
 
-%% 真实姿态只在决策完成后使用，不参与增益计算
-true_attitude_deg = double(stage.true_attitude_deg);
-R_true = attitude_to_rotation_h4(deg2rad(true_attitude_deg));
-[true_counts,true_stars] = predict_catalog_field_occupancy_1210(R_true,projection_args{:});
-if ~isempty(next_field_id)
-    fprintf('真值核对：%d 号视场内有 %d 颗像素有效星，实际检出还受漏检影响。\n', ...
-        next_field_id,true_counts(next_field_id));
+function a = rotation_deg(R)
+ra = atan2d(R(3,2),R(3,1));
+dec = asind(max(-1,min(1,R(3,3))));
+east = [-sind(ra),cosd(ra),0];
+north = [-sind(dec)*cosd(ra),-sind(dec)*sind(ra),cosd(dec)];
+a = [mod(ra,360),dec,mod(atan2d(R(1,:)*north',R(1,:)*east'),360)];
 end
-show_true_map(true_stars,true_attitude_deg,field_count,field_center_x_mm, ...
-    field_center_y_mm,field_radius_mm,front_focal_length_mm*tand(7/2),1024,1.15,true,true);
+
+function print_time(name,x)
+if isempty(x)
+    fprintf('%s：0 次，合计 0 ms，无均值。\n',name);
+else
+    fprintf('%s：%d 次，合计 %.3f ms，平均 %.3f ms。\n',name,numel(x),sum(x),mean(x));
+end
+end
+
+function [camera_vectors,x_mm,y_mm] = pixel_to_camera_vector_h4( ...
+    pixel_x,pixel_y,star_field_id,valid_mask, ...
+    field_center_x_mm,field_center_y_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    pixel_size_mm,detector_center_px)
+% Get_star_data_in_H4.m中project_stars_to_micro_fov_pixels_h4()的逆变换。
+% 每个微视场使用自身局部坐标系；输出方向矢量统一表达在相机坐标系。
+star_count = numel(pixel_x);
+camera_vectors = nan(star_count,3);
+x_mm = nan(star_count,1);
+y_mm = nan(star_count,1);
+
+global_x_axis = [1;0;0];
+valid_field_ids = unique(star_field_id(valid_mask),'sorted');
+
+for field_id_now = valid_field_ids(:)'
+
+    star_indices = find(valid_mask & star_field_id==field_id_now);
+    if isempty(star_indices)
+        continue;
+    end
+
+    field_axis = [ ...
+        -field_center_x_mm(field_id_now)/front_focal_length_mm; ...
+         field_center_y_mm(field_id_now)/front_focal_length_mm; ...
+         1];
+    field_axis = field_axis/norm(field_axis);
+
+    local_x_axis = global_x_axis- ...
+        dot(global_x_axis,field_axis)*field_axis;
+    local_x_axis = local_x_axis/norm(local_x_axis);
+
+    local_y_axis = cross(field_axis,local_x_axis);
+    local_y_axis = local_y_axis/norm(local_y_axis);
+
+    % 由像素偏移反算局部光线方向的横纵斜率。
+    local_x_ratio = -(pixel_x(star_indices)-detector_center_px(1))* ...
+        pixel_size_mm/system_focal_length_mm;
+    local_y_ratio = -(pixel_y(star_indices)-detector_center_px(2))* ...
+        pixel_size_mm/system_focal_length_mm;
+
+    ray_vectors = field_axis + ...
+        local_x_axis*local_x_ratio' + ...
+        local_y_axis*local_y_ratio';
+
+    ray_vectors = ray_vectors./sqrt(sum(ray_vectors.^2,1));
+
+    camera_vectors(star_indices,:) = ray_vectors';
+
+    if any(ray_vectors(3,:)<=eps)
+        continue;
+    end
+
+    x_mm(star_indices) = -front_focal_length_mm* ...
+        ray_vectors(1,:)'./ray_vectors(3,:)';
+    y_mm(star_indices) = front_focal_length_mm* ...
+        ray_vectors(2,:)'./ray_vectors(3,:)';
+end
+end
+
 
 function t = rank_fields(w,P,ids)
 % G_j = H_b(sum_q w_q P_qj) - sum_q w_q H_b(P_qj)，单位 bit。
@@ -180,38 +431,11 @@ end
 
 function id = choose_field(t)
 id = [];
-if ~isempty(t) && t.P_hit(1)>0
+if ~isempty(t) % 全零增益时仍扫描，避免提前停止
     id = t.FieldID(1);
 end
 end
 
-function b = update_branch(w,L,P,ids,original_id,description)
-% 贝叶斯更新。每个分支均从同一先验出发，且排除本轮已选视场。
-joint = w.*L;
-b.probability = sum(joint);
-b.posterior = [];
-b.next_field_id = [];
-b.gain_table = table();
-fprintf('%s。',description);
-if b.probability<=0
-    fprintf('该观测与模型矛盾，请检查假星、漏检和候选集。\n');
-    return;
-end
-post = joint/b.probability;
-b.posterior = table(original_id,post,'VariableNames',{'OriginalID','Weight'});
-b.gain_table = rank_fields(post,P,ids);
-b.next_field_id = choose_field(b.gain_table);
-if isempty(ids)
-    fprintf('已无未扫描视场，转入姿态验证。\n');
-elseif isempty(b.next_field_id)
-    fprintf('其余视场均无预测可检出星，请复核已有观测。\n');
-elseif b.gain_table.Gain_bit(1)==0
-    fprintf('仅凭有无星已无法区分，建议开启 %d 号视场验证位置。\n',b.next_field_id);
-else
-    fprintf('仅按有无星更新后，建议再开 %d 号视场（%.5f bit）。\n', ...
-        b.next_field_id,b.gain_table.Gain_bit(1));
-end
-end
 
 function R = attitude_to_rotation_h4(attitude_rad)
 % 与Probability_star_in_FOV.m中的姿态矩阵定义保持一致。
@@ -245,7 +469,7 @@ R = [camera_x';camera_y';camera_z'];
 end
 
 
-function file_path = locate_file_one_test_1210(file_name,root_dir)
+function file_path = locate_file_one_test_1210(file_name,root_dir,optional)
 % 优先在程序目录和当前工作目录查找，随后递归搜索子目录。
 search_roots = unique({root_dir,pwd},'stable');
 
@@ -272,6 +496,10 @@ if ~isempty(path_match)
     return;
 end
 
+if nargin>=3 && optional
+    file_path = '';
+    return;
+end
 error('找不到文件%s。请将文件放在scanning目录或当前工作目录下。', ...
     file_name);
 end
@@ -311,6 +539,7 @@ function [field_star_count,projected_star_data] = predict_catalog_field_occupanc
 field_count = grid_size^2;
 field_star_count = zeros(field_count,1);
 projected_star_data = struct( ...
+    'catalog_id',zeros(0,1), ...
     'x_mm',zeros(0,1), ...
     'y_mm',zeros(0,1), ...
     'magnitude',zeros(0,1), ...
@@ -401,6 +630,7 @@ end
 % pixel_valid仅用于有效星数统计，并用于区分图中的有效/无效星点。
 if nargout > 1
     projected_star_data = struct( ...
+        'catalog_id',catalog_index_candidate(inside_circle), ...
         'x_mm',x_candidate(inside_circle), ...
         'y_mm',y_candidate(inside_circle), ...
         'magnitude',catalog_mag(catalog_index_candidate(inside_circle)), ...
