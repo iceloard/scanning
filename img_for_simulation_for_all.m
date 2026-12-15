@@ -7,7 +7,7 @@ close all;
 % 读取三档质心噪声的仿真结果，保留原有三图，新版结果另显示三种策略的对比。
 %
 % 输入与准备
-%   默认优先读取 Simulation_for_all_results_new1.mat，找不到时读取原版结果。
+%   自动按 new2、new1、原版的顺序查找结果。new2 的图1到图3以多步预测为主方法。
 %   指定 result_name 可手动选择旧版或带时间戳的结果文件。
 %
 % 处理流程
@@ -17,7 +17,7 @@ close all;
 %   4. 图3按检出新星且继续选场的轮次统计平均耗时，排除终止轮。
 %
 %   5. 新版图4对比正确率、共同正确样本的追加开启数、第三星获取次数及计算时间。
-%   6. 新版图5显示相对原二元增益及顺序扫描少开、持平、多开的比例。
+%   6. 图5显示主方法相对各对照少开、持平、多开的比例。new2 图6显示计算耗时分解。
 %      图4和图5采用仿真保存的配对统计，不受 correct_only 设置影响。
 %
 % 显示设置
@@ -31,7 +31,7 @@ result_name = '';  % 空值自动选择
 correct_only = true;  % false 时也纳入得到唯一姿态但匹配错误的组
 root_dir = fileparts(mfilename('fullpath'));
 if isempty(result_name)
-    candidates = {'Simulation_for_all_results_new1.mat','Simulation_for_all_results.mat'};
+    candidates = {'Simulation_for_all_results_new2.mat','Simulation_for_all_results_new1.mat','Simulation_for_all_results.mat'};
 else
     candidates = {result_name};
 end
@@ -49,6 +49,10 @@ end
 assert(~isempty(result_file),'未找到仿真结果，请核对 result_name 和脚本目录。');
 names = {'result_05px','result_10px','result_15px'};
 data = load(result_file,names{:});
+is_new2 = all(cellfun(@(key) isfield(data,key) && isfield(data.(key),'paired') && ...
+    isfield(data.(key).paired,'keys'),names));
+main_method = '增益选通';
+if is_new2, main_method = '多步预测'; end
 colors = [0.00 0.38 0.72; 0.86 0.32 0.03; 0.05 0.56 0.38];
 labels = cell(1,3);
 series = struct([]);
@@ -101,12 +105,12 @@ end
 
 %% 图1 正值为少开，负值为多开，保留负值
 fig_saved = draw_series(series,'saved_fields',colors,labels, ...
-    '增益选通相对顺序扫描减少的视场数量', ...
+    [main_method '相对顺序扫描减少的视场数量'], ...
     [scope1 '，正值表示少开，负值表示多开'],'减少开启的视场数量（个）',true);
 
 %% 图2 从初始双星搜索至最终认定的算法时间，不含硬件曝光和切换
 fig_time = draw_series(series,'elapsed_ms',colors,labels, ...
-    '从双星候选搜索到最终姿态认定的总计算时间', ...
+    [main_method '从双星候选搜索到最终姿态认定的总计算时间'], ...
     [scope2 '，含初始空场筛选与终止轮'],'计算时间（ms）',false);
 
 %% 图3 检出新星且继续选场的各轮平均耗时
@@ -119,7 +123,7 @@ set(ax,'XTick',1:3,'XTickLabel',labels,'FontSize',12,'Box','off', ...
     'YGrid','on','GridAlpha',0.15,'TickDir','out');
 xlabel(ax,'质心定位噪声标准差');
 ylabel(ax,'平均耗时（ms）');
-title(ax,{'检出新星后至确定下一选通视场的平均耗时', ...
+title(ax,{[main_method '检出新星后至确定下一选通视场的平均耗时'], ...
     '含匹配、姿态解算、重投影与增益选场，排除终止轮'});
 top = max([0 hit_mean_ms(isfinite(hit_mean_ms))]);
 if top<=0, top = 1; end
@@ -137,7 +141,62 @@ for j = 1:3
 end
 
 %% 图4及图5 新旧增益与同条件顺序扫描的配对比较
-if all(cellfun(@(key) isfield(data.(key),'paired'),names))
+if is_new2
+    stats = [data.result_05px.paired data.result_10px.paired data.result_15px.paired];
+    methods = stats(1).methods;
+    counts = [stats.common_n];
+    thirds = arrayfun(@(d) nnz(d.third_mask),stats);
+    fig_compare = figure('Name','七种选通策略对比','NumberTitle','off', ...
+        'Color','w','Position',[50 70 1230 780]);
+    subplot(2,2,1);
+    grouped_methods(vertcat(stats.success_pct),methods,colors,labels,'全部样本唯一正确识别率','正确率（%）');
+    xlim([0 105]);
+    subplot(2,2,2);
+    grouped_methods(vertcat(stats.mean_additional),methods,colors,labels, ...
+        sprintf('共同正确样本的追加开启数（n = %d / %d / %d）',counts),'平均开启数量（个）');
+    subplot(2,2,3);
+    grouped_methods(vertcat(stats.mean_third),methods,colors,labels, ...
+        sprintf('从两星到第三星的追加开启数（n = %d / %d / %d）',thirds),'平均开启数量（个）');
+    subplot(2,2,4);
+    grouped_methods(vertcat(stats.mean_policy_ms),methods,colors,labels, ...
+        '全部样本的平均策略耗时（不含共享初始化）','时间（ms）');
+
+    fig_rates = figure('Name','多步预测相对其余六种策略的开启次数','NumberTitle','off', ...
+        'Color','w','Position',[80 85 1060 810]);
+    for j = 1:3
+        ax = subplot(3,1,j);
+        rates = stats(j).win_tie_loss_pct;
+        bars = barh(ax,1:6,rates,'stacked','EdgeColor','none');
+        bars(1).FaceColor = [0.14 0.63 0.51];
+        bars(2).FaceColor = [0.79 0.83 0.87];
+        bars(3).FaceColor = [0.94 0.47 0.25];
+        set(ax,'YTick',1:6,'YTickLabel',methods(2:end),'YDir','reverse','XLim',[0 100],'Box','off');
+        title(ax,sprintf('%s  多步预测相对各对照的开启次数（共同正确 n = %d）',labels{j},counts(j)));
+        if j==1
+            legend(ax,bars,{'少开','持平','多开'},'Location','northoutside','Orientation','horizontal','Box','off');
+        end
+        if j==3, xlabel(ax,'共同正确样本占比（%）'); end
+        if counts(j)==0
+            text(ax,50,3,'无共同正确样本','HorizontalAlignment','center');
+        else
+            for u = 1:6
+                for v = 1:3
+                    if rates(u,v)>=6
+                        text(ax,sum(rates(u,1:v))-rates(u,v)/2,u,sprintf('%.1f%%',rates(u,v)), ...
+                            'HorizontalAlignment','center','FontSize',9);
+                    end
+                end
+            end
+        end
+    end
+    fig_cost = figure('Name','计算耗时分解','NumberTitle','off','Color','w','Position',[90 150 1190 490]);
+    subplot(1,2,1);
+    grouped_methods(vertcat(stats.mean_compute_ms),methods,colors,labels, ...
+        '平均计算时间（含共享初始化）','时间（ms）');
+    subplot(1,2,2);
+    grouped_methods(vertcat(stats.mean_init_ms),{'双星查询','TRIAD 定姿','初始重投影','空场判断'}, ...
+        colors,labels,'共享初始化的主要步骤（不含其他开销）','时间（ms）');
+elseif all(cellfun(@(key) isfield(data.(key),'paired'),names))
     stats = cell(1,3);
     for j = 1:3
         stats{j} = data.(names{j}).paired;
@@ -199,6 +258,22 @@ if all(cellfun(@(key) isfield(data.(key),'paired'),names))
             end
         end
     end
+end
+
+function grouped_methods(values,methods,colors,labels,heading,unit)
+ax = gca;
+bars = barh(ax,1:numel(methods),values','grouped','EdgeColor','none');
+for j = 1:3
+    bars(j).FaceColor = colors(j,:);
+end
+set(ax,'YTick',1:numel(methods),'YTickLabel',methods,'YDir','reverse', ...
+    'Box','off','XGrid','on','GridAlpha',0.15,'FontSize',10);
+title(ax,heading);
+xlabel(ax,unit);
+legend(ax,bars,labels,'Location','southoutside','Orientation','horizontal','Box','off');
+if ~any(isfinite(values(:)))
+    text(ax,0.5,0.5,'无共同有效样本','Units','normalized','HorizontalAlignment','center');
+end
 end
 
 function fig = draw_series(series,key,colors,labels,heading,detail,unit,zero_line)
