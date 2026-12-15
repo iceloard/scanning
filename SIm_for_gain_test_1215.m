@@ -156,6 +156,12 @@ if N>1 && ~isempty(remaining)
             '原候选%d的预测星数与1210结果不一致。',original_id(q));
     end
 end
+% 保存顺序扫描的共同起点。两种策略共享初始预测，后续分别更新。
+initial_ids = original_id;
+initial_remaining = remaining;
+initial_cache = cache;
+initial_rays = rays;
+initial_pairs = pairs;
 fprintf('初始 %d 颗星，%d 个候选。首次投影及选场 %.3f ms。\n',star_count,N,initial_ms);
 if ~isempty(next_field_id)
     fprintf('首先开启 %d 号视场。\n',next_field_id);
@@ -252,8 +258,136 @@ if N>0
     fprintf('原编号          RA           Dec          Roll\n');
     fprintf('%6d  %12.7f  %12.7f  %12.7f\n',[original_id remaining_attitudes]');
 end
+%% 事后评估。以下投影、真值核对和顺序扫描均不参与增益选场或计时。
+fprintf('\n--- 姿态与真值对比 ---\n');
+fprintf('真实姿态（度） RA %.7f，Dec %.7f，Roll %.7f\n',true_attitude_deg);
+% 1210 保存的真星对标记按筛选后的候选顺序排列，仅供评估。
+true_pair_ids = initial_ids(logical(data.filtered_pose_result.candidate_is_true_catalog_pair(:)));
+attitude_error_arcsec = zeros(N,1);
+for q = 1:N
+    attitude_error_arcsec(q) = rotation_error_arcsec(R_set(:,:,q),R_true);
+    fprintf('原候选 %d 相对真值的总旋转误差 %.5f 角秒。\n',original_id(q),attitude_error_arcsec(q));
+end
+field_comparison = table();
+predicted_fields = [];
+true_fields = remaining(true_counts(remaining)>0);
+if N==1
+    delta_deg = final_attitude_deg-true_attitude_deg(:)';
+    delta_deg([1 3]) = mod(delta_deg([1 3])+180,360)-180;
+    fprintf('估计减真值（角秒） ΔRA %+.5f，ΔDec %+.5f，ΔRoll %+.5f\n',3600*delta_deg);
+    if ismember(original_id,true_pair_ids)
+        fprintf('最终候选对应的初始双星匹配正确。\n');
+    else
+        fprintf('警告：最终候选对应的初始双星匹配错误。\n');
+    end
+    fprintf('\n--- 未开启视场核对（仅模拟重投影，不实际开启）---\n');
+    % 重新从最终旋转矩阵投影，兼容初始就只有一个候选的情况。
+    predicted_counts = predict_catalog_field_occupancy_1210(final_R,projection_args{:});
+    predicted_fields = remaining(predicted_counts(remaining)>0);
+    field_comparison = table(remaining(:),predicted_counts(remaining),true_counts(remaining), ...
+        'VariableNames',{'FieldID','PredictedStars','TrueStars'});
+    if isempty(remaining)
+        fprintf('全部视场均已开启，无未开启视场。\n');
+    else
+        print_ids('最终姿态预测有有效星点的视场',predicted_fields);
+        print_ids('真实姿态重投影有有效星点的视场',true_fields);
+        check_ids = union(predicted_fields,true_fields);
+        if ~isempty(check_ids)
+            fprintf('视场编号    预测星数    真实星数\n');
+            fprintf('%6d      %6d      %6d\n', ...
+                [check_ids(:),predicted_counts(check_ids),true_counts(check_ids)]');
+        end
+        if isequal(predicted_counts(remaining),true_counts(remaining))
+            fprintf('所有未开启视场的有效星点数量与真值一致。\n');
+        else
+            print_ids('漏预测的有星视场',setdiff(true_fields,predicted_fields));
+            print_ids('误预测为有星的视场',setdiff(predicted_fields,true_fields));
+            common = intersect(predicted_fields,true_fields);
+            print_ids('均有星但星数不同的视场',common(predicted_counts(common)~=true_counts(common)));
+        end
+    end
+else
+    fprintf('未得到唯一姿态，跳过最终姿态预测。\n');
+    print_ids('未开启视场中真值重投影有有效星点的视场',true_fields);
+end
+
+%% 两个基准：完整遍历，以及从同一双星状态按编号依次开启、同条件停止。
+initial_open = field_count-numel(initial_remaining);
+total_open = initial_open+size(scan_log,1);
+saved_full = field_count-total_open;
+assert(saved_full==numel(remaining),'视场开启统计不一致。');
+fprintf('\n--- 视场开启次数对比 ---\n');
+fprintf('增益选通：初始 %d 个 + 后续 %d 个 = 共 %d 个。\n',initial_open,size(scan_log,1),total_open);
+fprintf('相对完整串行遍历 %d 个视场，少开 %d 个（%.2f%%）。\n', ...
+    field_count,saved_full,100*saved_full/field_count);
+[serial_order,serial_ids,serial_stars] = serial_replay(initial_remaining,initial_ids, ...
+    initial_pairs,initial_rays,initial_cache,replay,hard_empty,stop_count, ...
+    ray_args,catalog_vectors,gate_chord,projection_args,response);
+serial_open = initial_open+numel(serial_order);
+saved_serial = serial_open-total_open;
+fprintf('同条件顺序扫描：共开启 %d 个，累计 %d 颗星，剩余 %d 个候选。\n', ...
+    serial_open,serial_stars,numel(serial_ids));
+if saved_serial>0
+    fprintf('相对同条件顺序扫描，增益选通少开 %d 个（%.2f%%）。\n',saved_serial,100*saved_serial/serial_open);
+elseif saved_serial<0
+    fprintf('相对同条件顺序扫描，增益选通多开 %d 个（%.2f%%）。\n',-saved_serial,-100*saved_serial/serial_open);
+else
+    fprintf('两种策略开启次数相同，减少 0 个（0.00%%）。\n');
+end
+if N~=1 || numel(serial_ids)~=1 || ~ismember(original_id,true_pair_ids) || ~ismember(serial_ids,true_pair_ids)
+    fprintf('注意：两种策略未能都唯一保留正确星对，以上仅比较开启次数。\n');
+end
+
 show_true_map(true_stars,true_attitude_deg,field_count,field_center_x_mm, ...
     field_center_y_mm,field_radius_mm,front_focal_length_mm*tand(7/2),1024,1.15,true,true);
+
+function err = rotation_error_arcsec(R,R0)
+% atan2 形式兼顾很小的相对转角及接近180度的情况。
+D = R*R0';
+v = [D(3,2)-D(2,3);D(1,3)-D(3,1);D(2,1)-D(1,2)];
+err = 3600*atan2d(norm(v),trace(D)-1);
+end
+
+function print_ids(label,ids)
+fprintf('%s：',label);
+if isempty(ids)
+    fprintf('无。\n');
+else
+    fprintf(' %d',ids);
+    fprintf('\n');
+end
+end
+
+function [opened,ids,nstars] = serial_replay(fields,ids,pairs,rays,cache, ...
+    replay,hard_empty,stop_count,ray_args,V,gate,projection_args,response)
+% 顺序基准只改变选场次序，复用完全相同的观测、匹配门限及停止条件。
+% 软空场模式仅更新权重；权重不影响固定顺序或候选数量，故不必计算。
+opened = zeros(0,1);
+nstars = size(rays,1);
+for id = sort(fields(:))'
+    if numel(ids)<=1 || nstars>=stop_count
+        break;
+    end
+    opened(end+1,1) = id;
+    obs = replay(replay(:,1)==id,:);
+    added = size(obs,1);
+    if added>0
+        rays = [rays;pixel_to_camera_vector_h4(obs(:,2),obs(:,3), ...
+            obs(:,1),true(added,1),ray_args{:})];
+        nstars = size(rays,1);
+        [keep,R,pairs] = match_and_fit(rays,pairs,cache,id,V,gate);
+        ids = ids(keep);
+        if numel(ids)>1 && nstars<stop_count
+            [~,cache] = project_set(R,projection_args,response);
+        end
+    elseif hard_empty
+        keep = cellfun(@(s) s.valid_field_star_count(id)==0,cache);
+        pairs = pairs(keep,:);
+        cache = cache(keep);
+        ids = ids(keep);
+    end
+end
+end
 
 function [keep,Rout,out] = match_and_fit(rays,pairs,cache,id,V,gate)
 % 同场多星按一对一匹配逐颗扩展，联合所有观测做等权 Wahba 解算。
