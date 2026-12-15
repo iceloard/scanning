@@ -32,14 +32,17 @@ close all;
 %% 1. 参数设置
 self_test_only = false;
 test_position_gain();
-if self_test_only, return; end
+if self_test_only
+    fprintf('位置增益自检通过。\n');
+    return;
+end
 batch_clock = tic;
 root_dir = fileparts(mfilename('fullpath'));
 if isempty(root_dir), root_dir = pwd; end
 sample_count = 1000;
 sigma_list = [0.5 1 1.5];
 seed = 1209;
-print_each = true;  % false 时仍保存全部逐组对比
+progress_step = 50;  % 每档每完成50组刷新一次进度，逐组结果保存在MAT文件中
 stop_count = 4;
 response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
 out_file = fullfile(root_dir,'Simulation_for_all_results_new1.mat');
@@ -103,7 +106,6 @@ catalog_mag = twoMASS_list(:,1);
 catalog_vectors = normalize_rows_one_test_1210( ...
     twoMASS_list(:,2:4));
 
-
 %% 建立星表空间索引，加速每个候选姿态的星点预测
 % 49个圆形微视场的最远边缘到阵列中心的距离。
 array_outer_radius_mm = ...
@@ -137,7 +139,7 @@ cfg.V = catalog_vectors;
 fprintf('建立H4星对角距索引...\n');
 pair_index = build_index(catalog_vectors,catalog_searcher,2*catalog_search_radius_deg+0.1);
 setup_s = toc(batch_clock);
-fprintf('数据加载及索引 %.3f s，星对 %d 组（无序）。\n',setup_s,numel(pair_index.angle));
+total_trials = numel(sigma_list)*sample_count;
 groups = cell(1,3);
 for group_id = 1:3
     group_clock = tic;
@@ -148,22 +150,22 @@ for group_id = 1:3
     cfg.gate = 2*sin(atan(5*sigma*cfg.pitch/cfg.focal)/2);
     % 共用标准正态样本以便配对比较，分别缩放，绝不累加前一档噪声。
     stream = RandStream('mt19937ar','Seed',seed);
-    fprintf('\n噪声 %.1f px，探测器每轴标准差 %.6f mm，双星角距门限 %.6f°\n', ...
-        sigma,sigma*pixel_size_mm,cfg.tol);
-    if print_each
-        fprintf('组号 | 真值 RA Dec Roll (deg) | 增益法 RA Dec Roll (deg) | 总误差(角秒) | 开启/顺序/相对顺序少开 | 状态\n');
-    end
+    done = (group_id-1)*sample_count;
+    msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',0,sample_count,done,total_trials,100*done/total_trials);
+    fprintf('噪声 %.1f px  本档 / 总进度  %s',sigma,msg);
+    progress_len = length(msg);
     rows = cell(sample_count,1);
     for k = 1:sample_count
         r = run_case(data.noisy_star_data{k},double(data.attitude_all_deg(k,:)),cfg,pair_index,stream);
         r.index = k;
         rows{k} = r;
-        if print_each
-            fprintf('%4d | %11.6f %11.6f %11.6f | %11.6f %11.6f %11.6f | %.4f | %d/%d/%+d | %s\n', ...
-                k,r.true_deg,r.gain.final_deg,r.gain.error_arcsec,r.gain.open_count, ...
-                r.serial.open_count,r.saved_serial,r.gain.status);
-        elseif mod(k,50)==0
-            fprintf('%.1f px 已完成 %d/%d\n',sigma,k,sample_count);
+        if mod(k,progress_step)==0 || k==sample_count
+            done = (group_id-1)*sample_count+k;
+            msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',k,sample_count,done,total_trials,100*done/total_trials);
+            fprintf('%s%s',repmat(char(8),1,progress_len),msg);
+            progress_len = length(msg);
+            if k==sample_count, fprintf('\n'); end
+            drawnow limitrate;
         end
     end
     G = struct();
@@ -189,7 +191,7 @@ for group_id = 1:3
     G.paired = compare_methods(G.cases);
     G.summary.wall_s = toc(group_clock);
     groups{group_id} = G;
-    fprintf('本档总耗时 %.3f s（含噪声生成、三种策略、真值评估及逐组输出）。\n',G.summary.wall_s);
+
 end
 result_05px = groups{1};
 result_10px = groups{2};
@@ -205,8 +207,54 @@ if isfile(out_file)
     copyfile(out_file,backup);
 end
 save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
+wall_with_save_s = toc(batch_clock);
+fprintf('\n================ 最终分析 ================\n');
+for j = 1:numel(groups)
+    report_group(groups{j});
+end
 fprintf('\n%d 次测试，增益法计算合计 %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
-    batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,toc(batch_clock),out_file);
+    batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,wall_with_save_s,out_file);
+
+function report_group(G)
+S = G.summary;
+D = G.paired;
+n = numel(G.cases);
+fprintf('\n--- %.1f px（%d 组，耗时 %.3f s）---\n',G.sigma_px,n,S.wall_s);
+fprintf('位置增益 / 原二元增益 / 顺序扫描，全部样本正确率（%%） %.2f / %.2f / %.2f\n',D.success_pct);
+fprintf('三种方法平均计算时间（ms） %.3f / %.3f / %.3f\n',D.mean_compute_ms);
+fprintf('增益法正确 %d/%d（%.2f%%），唯一但错误 %d，多候选 %d，无候选 %d。顺序法正确 %d/%d。\n', ...
+    S.gain_correct,n,S.gain_success_pct,S.gain_wrong_unique,S.gain_ambiguous,S.gain_no_candidate,S.serial_correct,n);
+fprintf('平均开启：增益法 %.3f，顺序法 %.3f。以下差值为对照减增益法，负值表示多开。\n',S.mean_gain_open,S.mean_serial_open);
+fprintf('完整遍历：合计减少 %d，平均减少 %.3f（%.2f%%）。同条件顺序扫描：合计减少 %d，平均减少 %.3f（%.2f%%）。\n', ...
+    S.saved_full_total,S.saved_full_mean,S.saved_full_pct,S.saved_serial_total,S.saved_serial_mean,S.saved_serial_pct);
+if S.both_correct_count>0
+    fprintf('两种方法均识别正确的 %d 组，相对顺序扫描平均减少 %.3f（%.2f%%）。\n', ...
+        S.both_correct_count,S.both_saved_mean,S.both_saved_pct);
+else
+    fprintf('无共同识别正确的样本。\n');
+end
+if D.common_n>0
+    fprintf('三种方法均正确 %d 组，平均追加开启 %.3f / %.3f / %.3f 个。\n',D.common_n,D.mean_additional);
+    for j = 2:3
+        d = D.additional(D.common,j)-D.additional(D.common,1);
+        fprintf('相对%s平均少开 %+.3f 个，少开 / 持平 / 多开（%%） %.2f / %.2f / %.2f\n', ...
+            D.methods{j},mean(d),D.win_tie_loss_pct(j-1,:));
+    end
+end
+if any(D.third_mask)
+    fprintf('共同正确且均从两星找到第三星 %d 组，平均追加开启 %.3f / %.3f / %.3f 个。\n', ...
+        nnz(D.third_mask),D.mean_third);
+end
+ix = find(D.additional(:,1)>0 & D.additional(:,2)>0);
+if ~isempty(ix)
+    fprintf('新旧增益首选视场相同比例 %.2f%%（%d 组）。\n',D.same_first_pct,numel(ix));
+end
+fprintf('增益法计算 %.3f s，顺序法计算 %.3f s（分别计入共享初始化 %.3f s，不可直接相加）。\n', ...
+    S.gain_compute_s,S.serial_compute_s,S.shared_s);
+print_time('检出新星至下次选场',S.hit_ms);
+print_time('未检出至下次选场',S.empty_ms);
+fprintf('增益法终止轮合计 %.3f ms。\n',S.terminal_ms);
+end
 
 function db = build_index(V,tree,max_angle)
 % 只存一份无序星对，查询时恢复两种有序匹配。
@@ -420,7 +468,6 @@ else
 end
 end
 
-
 function model = position_model(cache,remaining,gate)
 % 每次重投影后只建立一次同场相容关系。空场筛选后按保留行取子集。
 % 多星视场采用保守规则，只要两候选有一对星的位置相容，就不预先计入排除收益。
@@ -522,7 +569,7 @@ out = scan(2,46,[1;2],[1 0 0;46 0 0],zeros(2,3),repmat(eye(3),1,1,3), ...
     [1 2;3 4;5 6],P,maps,c);
 assert(isequal(out.history(:,1),[47;48]) && isequal(out.catalog_ids,[1 2]), ...
     '连续空场回放自检失败。');
-fprintf('位置增益自检通过。\n');
+
 end
 
 function D = compare_methods(rows)
@@ -542,30 +589,27 @@ D.same_first_pct = NaN;
 D.saved_vs_binary = D.additional(:,2)-D.additional(:,1);
 D.saved_vs_serial = D.additional(:,3)-D.additional(:,1);
 D.mean_compute_ms = 1000*mean(D.compute_s,1);
-fprintf('位置增益 / 原二元增益 / 顺序扫描，全部样本正确率（%%） %.2f / %.2f / %.2f\n',D.success_pct);
-fprintf('三种方法平均计算时间（ms） %.3f / %.3f / %.3f\n',D.mean_compute_ms);
+
 if D.common_n>0
     X = D.additional(D.common,:);
     D.mean_additional = mean(X,1);
-    fprintf('三种方法均正确 %d 组，平均追加开启 %.3f / %.3f / %.3f 个。\n',D.common_n,D.mean_additional);
+
     for j = 2:3
         d = X(:,j)-X(:,1);
         D.win_tie_loss_pct(j-1,:) = 100*[mean(d>0) mean(d==0) mean(d<0)];
-        fprintf('相对%s平均少开 %+.3f 个，少开 / 持平 / 多开（%%） %.2f / %.2f / %.2f\n', ...
-            D.methods{j},mean(d),D.win_tie_loss_pct(j-1,:));
+
     end
 end
 D.third_mask = D.common & [rows.initial_stars]'==2 & all(isfinite(D.third_step),2);
 if any(D.third_mask)
     D.mean_third = mean(D.third_step(D.third_mask,:),1);
-    fprintf('共同正确且均从两星找到第三星 %d 组，平均追加开启 %.3f / %.3f / %.3f 个。\n', ...
-        nnz(D.third_mask),D.mean_third);
+
 end
 ix = find(D.additional(:,1)>0 & D.additional(:,2)>0);
 if ~isempty(ix)
     same = arrayfun(@(k) A(k).history(1,1)==B(k).history(1,1),ix);
     D.same_first_pct = mean(same)*100;
-    fprintf('新旧增益首选视场相同比例 %.2f%%（%d 组）。\n',D.same_first_pct,numel(ix));
+
 end
 end
 
@@ -633,24 +677,13 @@ S.saved_serial_pct = 100*S.saved_serial_total/sum(se);
 both = [A.correct] & [B.correct];
 S.both_correct_count = nnz(both);
 S.both_saved_mean = NaN; S.both_saved_pct = NaN;
-fprintf('增益法正确 %d/%d（%.2f%%），唯一但错误 %d，多候选 %d，无候选 %d。顺序法正确 %d/%d。\n', ...
-    S.gain_correct,n,S.gain_success_pct,S.gain_wrong_unique,S.gain_ambiguous,S.gain_no_candidate,S.serial_correct,n);
-fprintf('平均开启：增益法 %.3f，顺序法 %.3f。以下差值为对照减增益法，负值表示多开。\n',S.mean_gain_open,S.mean_serial_open);
-fprintf('完整遍历：合计减少 %d，平均减少 %.3f（%.2f%%）。同条件顺序扫描：合计减少 %d，平均减少 %.3f（%.2f%%）。\n', ...
-    S.saved_full_total,S.saved_full_mean,S.saved_full_pct,S.saved_serial_total,S.saved_serial_mean,S.saved_serial_pct);
+
 if any(both)
     S.both_saved_mean = mean(se(both)-ga(both));
     S.both_saved_pct = 100*sum(se(both)-ga(both))/sum(se(both));
-    fprintf('两种方法均识别正确的 %d 组，相对顺序扫描平均减少 %.3f（%.2f%%）。\n', ...
-        S.both_correct_count,S.both_saved_mean,S.both_saved_pct);
-else
-    fprintf('无共同识别正确的样本。\n');
+
 end
-fprintf('增益法计算 %.3f s，顺序法计算 %.3f s（分别计入共享初始化 %.3f s，不可直接相加）。\n', ...
-    S.gain_compute_s,S.serial_compute_s,S.shared_s);
-print_time('检出新星至下次选场',S.hit_ms);
-print_time('未检出至下次选场',S.empty_ms);
-fprintf('增益法终止轮合计 %.3f ms。\n',S.terminal_ms);
+
 end
 
 function rotation_all = ...
@@ -783,7 +816,6 @@ for q = 1:N
     p_hit(q,:) = 1-accumarray(j,1-p,[field_count,1],@prod,1)';
 end
 
-
 end
 
 function a = rotation_deg(R)
@@ -862,7 +894,6 @@ for field_id_now = valid_field_ids(:)'
 end
 end
 
-
 function t = rank_fields(w,P,ids)
 % G_j = H_b(sum_q w_q P_qj) - sum_q w_q H_b(P_qj)，单位 bit。
 % 平局优先检出概率高者，再按编号升序。零概率项按 0 log 0 = 0 处理。
@@ -913,7 +944,6 @@ camera_y = camera_y/norm(camera_y);
 
 R = [camera_x';camera_y';camera_z'];
 end
-
 
 function file_path = locate_file_one_test_1210(file_name,root_dir,optional)
 % 优先在程序目录和当前工作目录查找，随后递归搜索子目录。
