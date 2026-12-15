@@ -1,0 +1,936 @@
+%% Simulation_for_all  三档质心定位噪声下的49视场连续选通仿真
+% 先运行 GET_atti_in_2_star.m。需要 Statistics and Machine Learning Toolbox。
+% 读取原始坐标，重新加噪、搜索双星和执行空场筛选，不读取旧的带噪候选。
+% 输出一个MAT，内含三个结构体。cases(k).gain 和 .serial 保存两种策略的结果。
+% final_deg 为 [RA Dec Roll]，非唯一时为 NaN，所有剩余姿态见 candidate_deg。
+% 每轮 history 列为 [视场编号,信息增益bit,新增星数,剩余候选数,下一场,处理ms]。
+% 计时均为计算时间，不含硬件曝光、读出、切换。无绘图。
+batch_clock = tic;
+root_dir = fileparts(mfilename('fullpath'));
+if isempty(root_dir), root_dir = pwd; end
+sample_count = 1000;
+sigma_list = [0.5 1 1.5];
+seed = 1209;
+print_each = true;  % false 时仍保存全部逐组对比
+stop_count = 4;
+response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
+out_file = fullfile(root_dir,'Simulation_for_all_results.mat');
+if isfile(out_file)
+    out_file = fullfile(root_dir,['Simulation_for_all_results_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
+end
+input_file = locate_file_one_test_1210('GET_atti_in_2_star_candidates.mat',root_dir);
+data = load(input_file,'noisy_star_data','attitude_all_deg','star_data_parameters');
+assert(numel(data.noisy_star_data)>=sample_count && size(data.attitude_all_deg,1)>=sample_count, ...
+    '双星文件中的数据组数不足。');
+catalog_file_name = '2Mass_uniform_H4_IN10_20260706.mat';
+star_data_parameters = data.star_data_parameters;
+grid_size = double(star_data_parameters.grid_size);
+field_fov_deg = double(star_data_parameters.field_fov_deg);
+field_pitch_mm = double(star_data_parameters.field_pitch_mm);
+front_focal_length_mm = ...
+    double(star_data_parameters.front_focal_length_mm);
+system_focal_length_mm = ...
+    double(star_data_parameters.system_focal_length_mm);
+detector_pixel_size_um = ...
+    double(star_data_parameters.detector_pixel_size_um);
+detector_width_px = double(star_data_parameters.detector_width_px);
+detector_height_px = double(star_data_parameters.detector_height_px);
+detector_center_px = ...
+    double(star_data_parameters.detector_center_px(:)');
+
+if grid_size ~= 7
+    error('本程序要求7×7共49个选通视场，当前grid_size=%d。',grid_size);
+end
+if numel(detector_center_px) ~= 2
+    error('detector_center_px应为[x_center,y_center]。');
+end
+
+field_count = grid_size^2;
+center_index = (grid_size+1)/2;
+pixel_size_mm = detector_pixel_size_um*1e-3;
+field_radius_mm = front_focal_length_mm*tand(field_fov_deg/2);
+
+field_id_all = (1:field_count)';
+field_row = ceil(field_id_all/grid_size);
+field_col = mod(field_id_all-1,grid_size)+1;
+
+field_center_x_mm = (field_col-center_index)*field_pitch_mm;
+field_center_y_mm = (center_index-field_row)*field_pitch_mm;
+catalog_file = locate_file_one_test_1210( ...
+    catalog_file_name,root_dir);
+catalog_data = load(catalog_file,'twoMASS_list');
+
+if ~isfield(catalog_data,'twoMASS_list')
+    error('%s中不存在twoMASS_list变量。',catalog_file_name);
+end
+
+twoMASS_list_raw = double(catalog_data.twoMASS_list);
+if size(twoMASS_list_raw,2) < 4
+    error('twoMASS_list至少需要包含[星等,wx,wy,wz]四列。');
+end
+
+% 与Get_star_data_in_H4.m和GET_atti_in_2_star.m保持相同的星表行筛选。
+valid_catalog_row = all(isfinite(twoMASS_list_raw(:,1:4)),2);
+twoMASS_list = twoMASS_list_raw(valid_catalog_row,1:4);
+
+% 星表第一列为星等，必须与筛选后的方向矢量保持相同索引。
+catalog_mag = twoMASS_list(:,1);
+catalog_vectors = normalize_rows_one_test_1210( ...
+    twoMASS_list(:,2:4));
+
+
+%% 建立星表空间索引，加速每个候选姿态的星点预测
+% 49个圆形微视场的最远边缘到阵列中心的距离。
+array_outer_radius_mm = ...
+    sqrt(max(abs(field_center_x_mm))^2 + ...
+         max(abs(field_center_y_mm))^2) + field_radius_mm;
+
+% 与Get_star_data_in_H4.m中的星表检索角半径保持一致。
+catalog_search_radius_deg = ...
+    atand(array_outer_radius_mm/front_focal_length_mm)+0.05;
+catalog_search_radius_chord = ...
+    2*sind(catalog_search_radius_deg/2);
+
+catalog_searcher = KDTreeSearcher(catalog_vectors);
+projection_args = {catalog_vectors,catalog_mag,catalog_searcher, ...
+    catalog_search_radius_chord,field_center_x_mm,field_center_y_mm, ...
+    field_radius_mm,field_pitch_mm,center_index,front_focal_length_mm, ...
+    system_focal_length_mm,pixel_size_mm,detector_center_px, ...
+    detector_width_px,detector_height_px,grid_size};
+ray_args = {field_center_x_mm,field_center_y_mm,front_focal_length_mm, ...
+    system_focal_length_mm,pixel_size_mm,detector_center_px};
+cfg.projection = projection_args;
+cfg.ray = ray_args;
+cfg.response = response;
+cfg.stop = stop_count;
+cfg.pitch = pixel_size_mm;
+cfg.focal = system_focal_length_mm;
+cfg.width = detector_width_px;
+cfg.height = detector_height_px;
+cfg.V = catalog_vectors;
+% 任意阵列内星对角距不超过两倍检索半径，另留噪声及搜索门限余量。
+fprintf('建立H4星对角距索引...\n');
+pair_index = build_index(catalog_vectors,catalog_searcher,2*catalog_search_radius_deg+0.1);
+setup_s = toc(batch_clock);
+fprintf('数据加载及索引 %.3f s，星对 %d 组（无序）。\n',setup_s,numel(pair_index.angle));
+groups = cell(1,3);
+for group_id = 1:3
+    group_clock = tic;
+    sigma = sigma_list(group_id);
+    cfg.sigma = sigma;
+    cfg.tol = 3*sqrt(2)*atand(sigma*cfg.pitch/cfg.focal);
+    cfg.gate = 2*sin(atan(5*sigma*cfg.pitch/cfg.focal)/2);
+    % 共用标准正态样本以便配对比较，分别缩放，绝不累加前一档噪声。
+    stream = RandStream('mt19937ar','Seed',seed);
+    fprintf('\n噪声 %.1f px，探测器每轴标准差 %.6f mm，双星角距门限 %.6f°\n', ...
+        sigma,sigma*pixel_size_mm,cfg.tol);
+    if print_each
+        fprintf('组号 | 真值 RA Dec Roll (deg) | 增益法 RA Dec Roll (deg) | 总误差(角秒) | 开启/顺序/相对顺序少开 | 状态\n');
+    end
+    rows = cell(sample_count,1);
+    for k = 1:sample_count
+        r = run_case(data.noisy_star_data{k},double(data.attitude_all_deg(k,:)),cfg,pair_index,stream);
+        r.index = k;
+        rows{k} = r;
+        if print_each
+            fprintf('%4d | %11.6f %11.6f %11.6f | %11.6f %11.6f %11.6f | %.4f | %d/%d/%+d | %s\n', ...
+                k,r.true_deg,r.gain.final_deg,r.gain.error_arcsec,r.gain.open_count, ...
+                r.serial.open_count,r.saved_serial,r.gain.status);
+        elseif mod(k,50)==0
+            fprintf('%.1f px 已完成 %d/%d\n',sigma,k,sample_count);
+        end
+    end
+    G = struct();
+    G.sigma_px = sigma;
+    G.detector_sigma_mm = sigma*pixel_size_mm;
+    G.pair_tolerance_deg = cfg.tol;
+    G.fit_gate_px = 5*sigma;
+    G.seed = seed;
+    G.stop_count = stop_count;
+    G.response = response;
+    G.star_data_parameters = star_data_parameters;
+    G.cases = vertcat(rows{:});
+    A = [G.cases.gain]; B = [G.cases.serial];
+    G.comparison = table((1:sample_count)',vertcat(G.cases.true_deg), ...
+        vertcat(A.final_deg),vertcat(A.delta_arcsec),[A.error_arcsec]',[A.correct]', ...
+        vertcat(B.final_deg),[B.error_arcsec]',[B.correct]',[A.open_count]',[B.open_count]', ...
+        [G.cases.saved_full]',[G.cases.saved_serial]',[A.compute_s]',[B.compute_s]', ...
+        'VariableNames',{'Index','True_deg','Gain_deg','Delta_arcsec','Error_arcsec','Correct', ...
+        'Serial_deg','SerialError_arcsec','SerialCorrect','GainOpen','SerialOpen', ...
+        'SavedFull','SavedSerial','Gain_s','Serial_s'});
+    G.summary = summarize_group(G.cases);
+    G.summary.wall_s = toc(group_clock);
+    groups{group_id} = G;
+    fprintf('本档总耗时 %.3f s（含噪声生成、两种策略、真值评估及逐组输出）。\n',G.summary.wall_s);
+end
+result_05px = groups{1};
+result_10px = groups{2};
+result_15px = groups{3};
+batch_summary.setup_s = setup_s;
+batch_summary.input_file = input_file;
+batch_summary.catalog_file = catalog_file;
+batch_summary.wall_before_save_s = toc(batch_clock);
+batch_summary.gain_compute_s = sum(cellfun(@(g) g.summary.gain_compute_s,groups));
+batch_summary.n_trials = 3*sample_count;
+save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
+fprintf('\n%d 次测试，增益法计算合计 %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
+    batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,toc(batch_clock),out_file);
+
+function db = build_index(V,tree,max_angle)
+% 只存一份无序星对，查询时恢复两种有序匹配。
+blocks = cell(ceil(size(V,1)/1024),1);
+for b = 1:numel(blocks)
+    ids = ((b-1)*1024+1:min(b*1024,size(V,1)))';
+    nbr = rangesearch(tree,V(ids,:),2*sind(max_angle/2)+1e-12);
+    left = repelem(ids,cellfun(@numel,nbr(:)));
+    nbr = cellfun(@(v) v(:),nbr(:),'UniformOutput',false);
+    right = vertcat(nbr{:});
+    mask = right>left;
+    blocks{b} = [left(mask) right(mask)];
+end
+pairs = vertcat(blocks{:});
+dots = sum(V(pairs(:,1),:).*V(pairs(:,2),:),2);
+[db.angle,idx] = sort(acosd(max(-1,min(1,dots))));
+db.pairs = pairs(idx,:);
+assert(~isempty(db.angle),'星对索引为空。');
+end
+
+function ix = lower_bound(a,x)
+lo = 1; hi = numel(a)+1;
+while lo<hi
+    mid = floor((lo+hi)/2);
+    if a(mid)<x
+        lo = mid+1;
+    else
+        hi = mid;
+    end
+end
+ix = lo;
+end
+
+function r = run_case(s,truth,c,db,stream)
+f = double(s.field_id(:));
+x = double(s.pixel_x_original(:)); y = double(s.pixel_y_original(:));
+valid = logical(s.pixel_valid(:)) & f>=1 & f<=49 & f==fix(f) & ...
+    x>=1 & x<=c.width & y>=1 & y<=c.height;
+dx = zeros(size(x)); dy = zeros(size(y));
+dx(valid) = c.sigma*randn(stream,nnz(valid),1);
+dy(valid) = c.sigma*randn(stream,nnz(valid),1);
+xn = x+dx; yn = y+dy;
+seen = valid & xn>=1 & xn<=c.width & yn>=1 & yn<=c.height;
+[~,x0,y0] = pixel_to_camera_vector_h4(x,y,f,valid,c.ray{:});
+[~,x1,y1] = pixel_to_camera_vector_h4(xn,yn,f,seen,c.ray{:});
+r.true_deg = truth;
+r.noise.source_index = find(valid);
+r.noise.field_id = f(valid);
+r.noise.delta_px = [dx(valid) dy(valid)];
+r.noise.delta_detector_mm = r.noise.delta_px*c.pitch;
+r.noise.delta_front_mm = [x1(valid)-x0(valid) y1(valid)-y0(valid)];
+r.noise.noisy_front_mm = [reshape(double(s.x_mm_original(valid)),[],1) reshape(double(s.y_mm_original(valid)),[],1)] + r.noise.delta_front_mm;
+r.noise.valid_after_noise = seen(valid);
+obs = [f(seen) xn(seen) yn(seen)];
+clock0 = tic;
+fields = unique(obs(:,1));
+if numel(fields)<2
+    last = 49;
+else
+    last = fields(2);
+end
+start_rows = find(obs(:,1)<=last);
+initial = obs(start_rows,:);
+r.initial_fields = 1:last;
+r.empty_fields = setdiff(1:last,initial(:,1));
+r.initial_stars = size(initial,1);
+rays = pixel_to_camera_vector_h4(initial(:,2),initial(:,3),initial(:,1), ...
+    true(size(initial,1),1),c.ray{:});
+[R,pairs,P,cache,r.n_raw,r.n_after_empty] = initialize(initial(:,1),rays,r.empty_fields,c,db);
+r.n_initial = size(pairs,1);
+r.shared_s = toc(clock0);
+a = scan(true,last,start_rows,obs,rays,R,pairs,P,cache,c);
+b = scan(false,last,start_rows,obs,rays,R,pairs,P,cache,c);
+% 真值和星表身份只在两种选通决策全部结束后读取。
+true_ids = double(s.catalog_index(seen));
+R0 = attitude_to_rotation_h4(deg2rad(truth));
+r.gain = evaluate(a,truth,R0,true_ids,r.shared_s);
+r.serial = evaluate(b,truth,R0,true_ids,r.shared_s);
+r.saved_full = 49-r.gain.open_count;
+r.saved_serial = r.serial.open_count-r.gain.open_count;
+r.saved_full_pct = 100*r.saved_full/49;
+r.saved_serial_pct = 100*r.saved_serial/r.serial.open_count;
+end
+
+function [R,pairs,P,cache,nraw,nafter] = initialize(f,rays,empty,c,db)
+% 枚举前两个非空视场的所有跨场星对。若有额外星点，则验证并按观测顺序去重。
+m = numel(f);
+R = zeros(3,3,0); pairs = zeros(0,m);
+P = zeros(0,49); cache = cell(0,1);
+nraw = 0; nafter = 0;
+fields = unique(f);
+if numel(fields)<2, return; end
+for i = find(f==fields(1))'
+    for j = find(f==fields(2))'
+        a = acosd(max(-1,min(1,dot(rays(i,:),rays(j,:)))));
+        if a<0.05, continue; end
+        lo = lower_bound(db.angle,a-c.tol-1e-12);
+        hi = lower_bound(db.angle,a+c.tol+1e-12)-1;
+        if hi<lo, continue; end
+        B = db.pairs(lo:hi,:);
+        B = [B;B(:,[2 1])];
+        nraw = nraw+size(B,1);
+        T = triad_candidate_attitudes_two_star(c.V(B(:,1),:),c.V(B(:,2),:),rays(i,:),rays(j,:));
+        [prob,maps] = project_set(T,c.projection,c.response);
+        keep = cellfun(@(s) ~any(s.valid_field_star_count(empty)>0),maps);
+        nafter = nafter+nnz(keep);
+        if ~any(keep), continue; end
+        T = T(:,:,keep); B = B(keep,:); maps = maps(keep); prob = prob(keep,:);
+        order = [i j];
+        for id = fields(:)'
+            extra = setdiff(find(f==id)',order,'stable');
+            if isempty(extra), continue; end
+            order = [order extra(:)'];
+            [~,T,B] = match_and_fit(rays(order,:),B,maps,id,c.V,c.gate);
+            if isempty(B), break; end
+            [prob,maps] = project_set(T,c.projection,c.response);
+        end
+        if isempty(B), continue; end
+        [~,inv_order] = sort(order);
+        pairs = [pairs;B(:,inv_order)];
+        R = cat(3,R,T);
+        P = [P;prob];
+        cache = [cache;maps];
+    end
+end
+if ~isempty(pairs)
+    [pairs,ix] = unique(pairs,'rows','stable');
+    R = R(:,:,ix); P = P(ix,:); cache = cache(ix);
+end
+end
+
+function a = scan(use_gain,last,rows,obs,rays,R,pairs,P,cache,c)
+% 两个对照共用相同初始候选和观测，空场按1210严格剔除。
+start = tic;
+remaining = (last+1:49)';
+history = zeros(0,6);
+w = ones(size(pairs,1),1);
+[id,g] = decide(use_gain,remaining,w,P,numel(rows),c.stop);
+a.first_decision_ms = toc(start)*1000;
+while isfinite(id)
+    added = find(obs(:,1)==id);
+    tick = tic;
+    remaining(remaining==id) = [];
+    if ~isempty(added)
+        rows = [rows;added];
+        fresh = pixel_to_camera_vector_h4(obs(added,2),obs(added,3),obs(added,1), ...
+            true(numel(added),1),c.ray{:});
+        rays = [rays;fresh];
+        [keep,R,pairs] = match_and_fit(rays,pairs,cache,id,c.V,c.gate);
+        w = w(keep).*P(keep,id);
+        [P,cache] = project_set(R,c.projection,c.response);
+    else
+        keep = cellfun(@(s) s.valid_field_star_count(id)==0,cache);
+        w = w(keep);
+        R = R(:,:,keep); pairs = pairs(keep,:);
+        P = P(keep,:); cache = cache(keep);
+    end
+    [next,gn] = decide(use_gain,remaining,w,P,numel(rows),c.stop);
+    ms = toc(tick)*1000;
+    history(end+1,:) = [id g numel(added) size(pairs,1) next ms];
+    id = next; g = gn;
+end
+a.policy_s = toc(start);
+a.history = history;
+a.open_order = [1:last history(:,1)'];
+a.open_count = numel(a.open_order);
+assert(numel(unique(a.open_order))==a.open_count && a.open_count<=49, ...
+    '存在重复或越界开启的视场。');
+a.rows = rows; a.R = R; a.catalog_ids = pairs;
+a.n_stars = numel(rows);
+a.n_candidates = size(pairs,1);
+a.hit_ms = history(history(:,3)>0 & isfinite(history(:,5)),6);
+a.empty_ms = history(history(:,3)==0 & isfinite(history(:,5)),6);
+a.terminal_ms = sum(history(~isfinite(history(:,5)),6));
+end
+
+function [id,g] = decide(use_gain,remaining,w,P,n,stop)
+id = NaN; g = NaN;
+if numel(w)<=1 || n>=stop || isempty(remaining), return; end
+if use_gain
+    t = rank_fields(w/sum(w),P,remaining);
+    id = t.FieldID(1); g = t.Gain_bit(1);
+else
+    id = remaining(1);
+end
+end
+
+function a = evaluate(a,truth,R0,true_ids,common)
+a.compute_s = common+a.policy_s;
+a.final_deg = nan(1,3);
+a.delta_arcsec = nan(1,3);
+a.error_arcsec = NaN;
+a.correct = false;
+a.candidate_deg = nan(a.n_candidates,3);
+a.candidate_error_arcsec = nan(a.n_candidates,1);
+for q = 1:a.n_candidates
+    a.candidate_deg(q,:) = rotation_deg(a.R(:,:,q));
+    a.candidate_error_arcsec(q) = rotation_error_arcsec(a.R(:,:,q),R0);
+end
+if a.n_candidates==1
+    a.final_deg = a.candidate_deg(1,:);
+    delta = a.final_deg-truth;
+    delta([1 3]) = mod(delta([1 3])+180,360)-180;
+    a.delta_arcsec = 3600*delta;
+    a.error_arcsec = a.candidate_error_arcsec(1);
+    a.correct = isequal(a.catalog_ids,reshape(true_ids(a.rows),1,[]));
+    if a.correct
+        a.status = '唯一且匹配正确';
+    else
+        a.status = '唯一但匹配错误';
+    end
+elseif a.n_candidates==0
+    a.status = '无候选或不足两个非空视场';
+else
+    a.status = '多候选未定姿';
+end
+end
+
+function S = summarize_group(rows)
+A = [rows.gain]; B = [rows.serial];
+n = numel(rows);
+S.n = n;
+S.shared_s = sum([rows.shared_s]);
+S.gain_compute_s = sum([A.compute_s]);
+S.serial_compute_s = sum([B.compute_s]);
+S.gain_policy_s = sum([A.policy_s]);
+S.serial_policy_s = sum([B.policy_s]);
+S.hit_ms = vertcat(A.hit_ms);
+S.empty_ms = vertcat(A.empty_ms);
+S.terminal_ms = sum([A.terminal_ms]);
+S.gain_correct = nnz([A.correct]);
+S.serial_correct = nnz([B.correct]);
+S.gain_success_pct = 100*S.gain_correct/n;
+S.serial_success_pct = 100*S.serial_correct/n;
+S.gain_ambiguous = nnz([A.n_candidates]>1);
+S.gain_no_candidate = nnz([A.n_candidates]==0);
+S.gain_wrong_unique = n-S.gain_correct-S.gain_ambiguous-S.gain_no_candidate;
+err = [A.error_arcsec];
+S.correct_rms_arcsec = sqrt(mean(err([A.correct]).^2));
+ga = [A.open_count]; se = [B.open_count];
+S.mean_gain_open = mean(ga);
+S.mean_serial_open = mean(se);
+S.saved_full_total = sum(49-ga);
+S.saved_full_mean = mean(49-ga);
+S.saved_full_pct = 100*S.saved_full_total/(49*n);
+S.saved_serial_total = sum(se-ga);
+S.saved_serial_mean = mean(se-ga);
+S.saved_serial_pct = 100*S.saved_serial_total/sum(se);
+both = [A.correct] & [B.correct];
+S.both_correct_count = nnz(both);
+S.both_saved_mean = NaN; S.both_saved_pct = NaN;
+fprintf('增益法正确 %d/%d（%.2f%%），唯一但错误 %d，多候选 %d，无候选 %d。顺序法正确 %d/%d。\n', ...
+    S.gain_correct,n,S.gain_success_pct,S.gain_wrong_unique,S.gain_ambiguous,S.gain_no_candidate,S.serial_correct,n);
+fprintf('平均开启：增益法 %.3f，顺序法 %.3f。以下差值为对照减增益法，负值表示多开。\n',S.mean_gain_open,S.mean_serial_open);
+fprintf('完整遍历：合计减少 %d，平均减少 %.3f（%.2f%%）。同条件顺序扫描：合计减少 %d，平均减少 %.3f（%.2f%%）。\n', ...
+    S.saved_full_total,S.saved_full_mean,S.saved_full_pct,S.saved_serial_total,S.saved_serial_mean,S.saved_serial_pct);
+if any(both)
+    S.both_saved_mean = mean(se(both)-ga(both));
+    S.both_saved_pct = 100*sum(se(both)-ga(both))/sum(se(both));
+    fprintf('两种方法均识别正确的 %d 组，相对顺序扫描平均减少 %.3f（%.2f%%）。\n', ...
+        S.both_correct_count,S.both_saved_mean,S.both_saved_pct);
+else
+    fprintf('无共同识别正确的样本。\n');
+end
+fprintf('增益法计算 %.3f s，顺序法计算 %.3f s（分别计入共享初始化 %.3f s，不可直接相加）。\n', ...
+    S.gain_compute_s,S.serial_compute_s,S.shared_s);
+print_time('检出新星至下次选场',S.hit_ms);
+print_time('未检出至下次选场',S.empty_ms);
+fprintf('增益法终止轮合计 %.3f ms。\n',S.terminal_ms);
+end
+
+function rotation_all = ...
+    triad_candidate_attitudes_two_star(catalog_v1,catalog_v2,observed_w1,observed_w2)
+% 对一组有序星表双星匹配，向量化执行TRIAD双矢量定姿。
+% catalog_v1和catalog_v2均为N×3；observed_w1、observed_w2为同一观测星对。
+% 返回R满足w=R*v，即星表/惯性坐标系到相机坐标系的旋转矩阵。
+
+candidate_count = size(catalog_v1,1);
+
+t1 = normalize_rows_one_test_1210(catalog_v1);
+v2 = normalize_rows_one_test_1210(catalog_v2);
+
+t2_raw = v2-sum(v2.*t1,2).*t1;
+t2_norm = sqrt(sum(t2_raw.^2,2));
+if any(t2_norm<1e-10)
+    error('角距筛选后仍出现近共线的星表双矢量。');
+end
+t2 = t2_raw./t2_norm;
+t3 = cross(t1,t2,2);
+
+b1 = repmat(observed_w1(:)',candidate_count,1);
+w2 = repmat(observed_w2(:)',candidate_count,1);
+b2_raw = w2-sum(w2.*b1,2).*b1;
+b2_norm = sqrt(sum(b2_raw.^2,2));
+
+if any(b2_norm<1e-10)
+    error('观测双矢量近似共线，无法构造TRIAD正交基。');
+end
+
+b2 = b2_raw./b2_norm;
+b3 = cross(b1,b2,2);
+
+% R=B*T'，逐元素向量化构造3×3×N候选旋转矩阵。
+rotation_all = zeros(3,3,candidate_count);
+for row_index = 1:3
+    for col_index = 1:3
+        rotation_all(row_index,col_index,:) = reshape( ...
+            b1(:,row_index).*t1(:,col_index)+ ...
+            b2(:,row_index).*t2(:,col_index)+ ...
+            b3(:,row_index).*t3(:,col_index), ...
+            1,1,candidate_count);
+    end
+end
+end
+
+function err = rotation_error_arcsec(R,R0)
+% atan2 形式兼顾很小的相对转角及接近180度的情况。
+D = R*R0';
+v = [D(3,2)-D(2,3);D(1,3)-D(3,1);D(2,1)-D(1,2)];
+err = 3600*atan2d(norm(v),trace(D)-1);
+end
+
+function [keep,Rout,out] = match_and_fit(rays,pairs,cache,id,V,gate)
+% 同场多星按一对一匹配逐颗扩展，联合所有观测做等权 Wahba 解算。
+% 只使用候选自己预测的星表编号，不读取模拟观测中的真实星表编号。
+n = size(pairs,1);
+m = size(rays,1);
+keep = false(n,1);
+Rout = zeros(3,3,n);
+out = zeros(n,m);
+for q = 1:n
+    s = cache{q};
+    pool = s.catalog_id(s.pixel_valid & s.field_id==id);
+    options = pairs(q,:);
+    for k = size(pairs,2)+1:m
+        expanded = zeros(0,k);
+        for a = 1:size(options,1)
+            base = options(a,:);
+            candidates = setdiff(pool,base);
+            for b = 1:numel(candidates)
+                c = candidates(b);
+                % 任意两星的弦长差不能超过两个方向残差上界之和。
+                d1 = sqrt(sum((V(base,:)-V(c,:)).^2,2));
+                d2 = sqrt(sum((rays(1:k-1,:)-rays(k,:)).^2,2));
+                if all(abs(d1-d2)<=2*gate)
+                    expanded(end+1,:) = [base c];
+                end
+            end
+        end
+        options = expanded;
+        if isempty(options), break; end
+    end
+    best = inf;
+    for a = 1:size(options,1)
+        v = V(options(a,:),:);
+        [U,~,W] = svd(rays'*v);
+        R = U*diag([1 1 sign(det(U*W'))])*W';
+        e2 = sum((rays-v*R').^2,2);
+        if max(e2)<=gate^2 && sum(e2)<best
+            best = sum(e2);
+            Rout(:,:,q) = R;
+            out(q,:) = options(a,:);
+            keep(q) = true;
+        end
+    end
+end
+Rout = Rout(:,:,keep);
+out = out(keep,:);
+end
+
+function [p_hit,cache] = project_set(R_set,projection_args,response)
+N = size(R_set,3);
+% projection_args 不含旋转矩阵 R，第5、6项为中心坐标，第7项为圆形视场半径。
+field_center_x_mm = projection_args{5};
+field_center_y_mm = projection_args{6};
+field_radius_mm = projection_args{7};
+field_count = numel(field_center_x_mm);
+assert(isequal(size(field_center_x_mm),[49 1]) && ...
+    isequal(size(field_center_y_mm),[49 1]) && ...
+    isscalar(field_radius_mm) && isfinite(field_radius_mm) && field_radius_mm>0, ...
+    '投影参数错误：需要49个视场的中心坐标和一个正的视场半径。');
+mag50 = response(1);
+mag_scale = response(2);
+edge_start = response(3);
+edge_floor = response(4);
+cache = cell(N,1);
+% p_hit(q,j) = 1 - prod_i(1-P_qij)，假设各星独立检出，不计假星。
+p_hit = zeros(N,field_count);
+for q = 1:N
+    [~,stars] = predict_catalog_field_occupancy_1210(R_set(:,:,q),projection_args{:});
+    cache{q} = stars;
+    valid = stars.pixel_valid;
+    j = stars.field_id(valid);
+    if isempty(j), continue; end
+    rho = hypot(stars.x_mm(valid)-field_center_x_mm(j), ...
+                stars.y_mm(valid)-field_center_y_mm(j))/field_radius_mm;
+    edge = 1-(1-edge_floor)*max(0,(rho-edge_start)/(1-edge_start)).^2;
+    p = edge./(1+exp((stars.magnitude(valid)-mag50)/mag_scale));
+    p_hit(q,:) = 1-accumarray(j,1-p,[field_count,1],@prod,1)';
+end
+
+
+end
+
+function a = rotation_deg(R)
+ra = atan2d(R(3,2),R(3,1));
+dec = asind(max(-1,min(1,R(3,3))));
+east = [-sind(ra),cosd(ra),0];
+north = [-sind(dec)*cosd(ra),-sind(dec)*sind(ra),cosd(dec)];
+a = [mod(ra,360),dec,mod(atan2d(R(1,:)*north',R(1,:)*east'),360)];
+end
+
+function print_time(name,x)
+if isempty(x)
+    fprintf('%s：0 次，合计 0 ms，无均值。\n',name);
+else
+    fprintf('%s：%d 次，合计 %.3f ms，平均 %.3f ms。\n',name,numel(x),sum(x),mean(x));
+end
+end
+
+function [camera_vectors,x_mm,y_mm] = pixel_to_camera_vector_h4( ...
+    pixel_x,pixel_y,star_field_id,valid_mask, ...
+    field_center_x_mm,field_center_y_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    pixel_size_mm,detector_center_px)
+% Get_star_data_in_H4.m中project_stars_to_micro_fov_pixels_h4()的逆变换。
+% 每个微视场使用自身局部坐标系；输出方向矢量统一表达在相机坐标系。
+star_count = numel(pixel_x);
+camera_vectors = nan(star_count,3);
+x_mm = nan(star_count,1);
+y_mm = nan(star_count,1);
+
+global_x_axis = [1;0;0];
+valid_field_ids = unique(star_field_id(valid_mask),'sorted');
+
+for field_id_now = valid_field_ids(:)'
+
+    star_indices = find(valid_mask & star_field_id==field_id_now);
+    if isempty(star_indices)
+        continue;
+    end
+
+    field_axis = [ ...
+        -field_center_x_mm(field_id_now)/front_focal_length_mm; ...
+         field_center_y_mm(field_id_now)/front_focal_length_mm; ...
+         1];
+    field_axis = field_axis/norm(field_axis);
+
+    local_x_axis = global_x_axis- ...
+        dot(global_x_axis,field_axis)*field_axis;
+    local_x_axis = local_x_axis/norm(local_x_axis);
+
+    local_y_axis = cross(field_axis,local_x_axis);
+    local_y_axis = local_y_axis/norm(local_y_axis);
+
+    % 由像素偏移反算局部光线方向的横纵斜率。
+    local_x_ratio = -(pixel_x(star_indices)-detector_center_px(1))* ...
+        pixel_size_mm/system_focal_length_mm;
+    local_y_ratio = -(pixel_y(star_indices)-detector_center_px(2))* ...
+        pixel_size_mm/system_focal_length_mm;
+
+    ray_vectors = field_axis + ...
+        local_x_axis*local_x_ratio' + ...
+        local_y_axis*local_y_ratio';
+
+    ray_vectors = ray_vectors./sqrt(sum(ray_vectors.^2,1));
+
+    camera_vectors(star_indices,:) = ray_vectors';
+
+    if any(ray_vectors(3,:)<=eps)
+        continue;
+    end
+
+    x_mm(star_indices) = -front_focal_length_mm* ...
+        ray_vectors(1,:)'./ray_vectors(3,:)';
+    y_mm(star_indices) = front_focal_length_mm* ...
+        ray_vectors(2,:)'./ray_vectors(3,:)';
+end
+end
+
+
+function t = rank_fields(w,P,ids)
+% G_j = H_b(sum_q w_q P_qj) - sum_q w_q H_b(P_qj)，单位 bit。
+% 平局优先检出概率高者，再按编号升序。零概率项按 0 log 0 = 0 处理。
+if isempty(ids)
+    t = table();
+    return;
+end
+A = P(:,ids);
+p = min(1,max(0,w'*A));
+g = binary_entropy(p)-w'*binary_entropy(A);
+g(abs(g)<1e-12) = 0;
+t = table(ids(:),g(:),p(:),1-p(:), ...
+    'VariableNames',{'FieldID','Gain_bit','P_hit','P_empty'});
+t = sortrows(t,[-2 -3 1]);
+end
+
+function h = binary_entropy(p)
+h = -p.*log2(max(realmin,p))-(1-p).*log2(max(realmin,1-p));
+end
+
+function R = attitude_to_rotation_h4(attitude_rad)
+% 与Probability_star_in_FOV.m中的姿态矩阵定义保持一致。
+attitude_rad = double(attitude_rad(:)');
+if numel(attitude_rad) ~= 3 || any(~isfinite(attitude_rad))
+    error('姿态必须为包含RA、Dec、Roll的三个有限弧度值。');
+end
+
+ra = attitude_rad(1);
+dec = attitude_rad(2);
+roll = attitude_rad(3);
+
+boresight = [cos(dec)*cos(ra); ...
+             cos(dec)*sin(ra); ...
+             sin(dec)];
+
+east = [-sin(ra);cos(ra);0];
+
+north = [-sin(dec)*cos(ra); ...
+         -sin(dec)*sin(ra); ...
+          cos(dec)];
+
+camera_x = cos(roll)*east+sin(roll)*north;
+camera_x = camera_x/norm(camera_x);
+
+camera_z = boresight/norm(boresight);
+camera_y = cross(camera_z,camera_x);
+camera_y = camera_y/norm(camera_y);
+
+R = [camera_x';camera_y';camera_z'];
+end
+
+
+function file_path = locate_file_one_test_1210(file_name,root_dir,optional)
+% 优先在程序目录和当前工作目录查找，随后递归搜索子目录。
+search_roots = unique({root_dir,pwd},'stable');
+
+for k = 1:numel(search_roots)
+    folder_now = search_roots{k};
+    direct_path = fullfile(folder_now,file_name);
+
+    if exist(direct_path,'file') == 2
+        file_path = direct_path;
+        return;
+    end
+
+    recursive_file = dir(fullfile(folder_now,'**',file_name));
+    if ~isempty(recursive_file)
+        file_path = fullfile(recursive_file(1).folder, ...
+            recursive_file(1).name);
+        return;
+    end
+end
+
+path_match = which(file_name);
+if ~isempty(path_match)
+    file_path = path_match;
+    return;
+end
+
+if nargin>=3 && optional
+    file_path = '';
+    return;
+end
+error('找不到文件%s。请将文件放在scanning目录或当前工作目录下。', ...
+    file_name);
+end
+
+function X = normalize_rows_one_test_1210(X)
+% 将星表方向矢量逐行归一化。
+X = double(X);
+row_norm = sqrt(sum(X.^2,2));
+
+if any(~isfinite(row_norm)) || any(row_norm<eps)
+    error('H4星表方向矢量中存在零向量或非有限值。');
+end
+
+X = X./row_norm;
+end
+
+function [field_star_count,projected_star_data] = predict_catalog_field_occupancy_1210( ...
+    R,catalog_vectors,catalog_mag,catalog_searcher,search_radius_chord, ...
+    field_center_x_mm,field_center_y_mm, ...
+    field_radius_mm,field_pitch_mm,center_index, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    pixel_size_mm,detector_center_px, ...
+    detector_width_px,detector_height_px,grid_size)
+% 根据候选姿态，将H4星表投影到49个微视场，统计各视场有效星点数。
+%
+% 完全复用Get_star_data_in_H4.m的几何判断：
+%   (1) v_camera=R*w_catalog；
+%   (2) 前端像面投影；
+%   (3) 分配到最近微视场中心；
+%   (4) 圆形微视场边界判断；
+%   (5) 通过对应微视场局部坐标系投影到后端像素平面；
+%   (6) 仅统计640×512像素范围内的星点。
+%
+% 使用boresight周围的KD-tree球冠查询，避免每个候选姿态旋转完整星表。
+% 查询半径与Get_star_data_in_H4.m中的search_radius_deg保持一致。
+
+field_count = grid_size^2;
+field_star_count = zeros(field_count,1);
+projected_star_data = struct( ...
+    'catalog_id',zeros(0,1), ...
+    'x_mm',zeros(0,1), ...
+    'y_mm',zeros(0,1), ...
+    'magnitude',zeros(0,1), ...
+    'field_id',zeros(0,1), ...
+    'pixel_x',zeros(0,1), ...
+    'pixel_y',zeros(0,1), ...
+    'pixel_valid',false(0,1), ...
+    'valid_field_star_count',zeros(field_count,1));
+
+% R将星表坐标转换到相机坐标，故相机光轴在星表坐标系中的方向为R'*ez。
+boresight_catalog = R'*[0;0;1];
+boresight_catalog = boresight_catalog/norm(boresight_catalog);
+
+catalog_candidates_cell = rangesearch( ...
+    catalog_searcher,boresight_catalog(:)',search_radius_chord);
+
+catalog_candidate_index = catalog_candidates_cell{1}(:);
+if isempty(catalog_candidate_index)
+    return;
+end
+
+camera_vectors = R*catalog_vectors(catalog_candidate_index,:)';
+
+% 只保留相机前方的星点。
+front_mask = camera_vectors(3,:)>0;
+if ~any(front_mask)
+    return;
+end
+
+camera_vectors_front = camera_vectors(:,front_mask);
+catalog_index_front = catalog_candidate_index(front_mask);
+
+% 前端望远镜像面投影，与Get_star_data_in_H4.m保持一致。
+x_image_mm = -front_focal_length_mm* ...
+    camera_vectors_front(1,:)'./camera_vectors_front(3,:)';
+y_image_mm = front_focal_length_mm* ...
+    camera_vectors_front(2,:)'./camera_vectors_front(3,:)';
+
+% 分配到最近的微视场中心，采用原程序的行优先编号方式。
+candidate_col = round(x_image_mm/field_pitch_mm)+center_index;
+candidate_row = round(-y_image_mm/field_pitch_mm)+center_index;
+
+valid_candidate = candidate_col>=1 & candidate_col<=grid_size & ...
+    candidate_row>=1 & candidate_row<=grid_size;
+
+if ~any(valid_candidate)
+    return;
+end
+
+candidate_field_id = ...
+    (candidate_row(valid_candidate)-1)*grid_size+ ...
+    candidate_col(valid_candidate);
+
+x_candidate = x_image_mm(valid_candidate);
+y_candidate = y_image_mm(valid_candidate);
+catalog_index_candidate = catalog_index_front(valid_candidate);
+camera_vector_candidate = camera_vectors_front(:,valid_candidate);
+
+% 圆形微视场判断，与原始星图生成程序完全一致。
+dx = x_candidate-field_center_x_mm(candidate_field_id);
+dy = y_candidate-field_center_y_mm(candidate_field_id);
+inside_circle = dx.^2+dy.^2<=field_radius_mm^2;
+
+if ~any(inside_circle)
+    return;
+end
+
+star_field_id = candidate_field_id(inside_circle);
+camera_vector_star = camera_vector_candidate(:,inside_circle);
+
+% 将圆形视场内的星点投影到各自微视场的后端探测器。
+[pixel_x,pixel_y] = project_stars_to_micro_fov_pixels_1210( ...
+    camera_vector_star,star_field_id, ...
+    field_center_x_mm,field_center_y_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    pixel_size_mm,detector_center_px);
+
+pixel_valid = isfinite(pixel_x) & isfinite(pixel_y) & ...
+    pixel_x>=1 & pixel_x<=detector_width_px & ...
+    pixel_y>=1 & pixel_y<=detector_height_px;
+
+if any(pixel_valid)
+    field_star_count = accumarray( ...
+        star_field_id(pixel_valid),1,[field_count,1]);
+end
+
+% 第二输出用于重投影图像显示，保留圆形微视场内的全部星点；
+% pixel_valid仅用于有效星数统计，并用于区分图中的有效/无效星点。
+if nargout > 1
+    projected_star_data = struct( ...
+        'catalog_id',catalog_index_candidate(inside_circle), ...
+        'x_mm',x_candidate(inside_circle), ...
+        'y_mm',y_candidate(inside_circle), ...
+        'magnitude',catalog_mag(catalog_index_candidate(inside_circle)), ...
+        'field_id',star_field_id, ...
+        'pixel_x',pixel_x, ...
+        'pixel_y',pixel_y, ...
+        'pixel_valid',pixel_valid, ...
+        'valid_field_star_count',field_star_count);
+end
+end
+
+function [pixel_x,pixel_y] = project_stars_to_micro_fov_pixels_1210( ...
+    camera_vectors,star_field_id, ...
+    field_center_x_mm,field_center_y_mm, ...
+    front_focal_length_mm,system_focal_length_mm, ...
+    pixel_size_mm,detector_center_px)
+% 与Get_star_data_in_H4.m中的project_stars_to_micro_fov_pixels_h4一致。
+star_count = size(camera_vectors,2);
+pixel_x = nan(star_count,1);
+pixel_y = nan(star_count,1);
+
+if star_count==0
+    return;
+end
+
+global_x_axis = [1;0;0];
+unique_field_id = unique(star_field_id(:))';
+
+for field_id_now = unique_field_id
+    star_indices = find(star_field_id==field_id_now);
+
+    field_axis = [ ...
+        -field_center_x_mm(field_id_now)/front_focal_length_mm; ...
+         field_center_y_mm(field_id_now)/front_focal_length_mm; ...
+         1];
+    field_axis = field_axis/norm(field_axis);
+
+    local_x_axis = global_x_axis- ...
+        dot(global_x_axis,field_axis)*field_axis;
+    local_x_axis = local_x_axis/norm(local_x_axis);
+
+    local_y_axis = cross(field_axis,local_x_axis);
+    local_y_axis = local_y_axis/norm(local_y_axis);
+
+    star_vectors_now = camera_vectors(:,star_indices);
+    local_x = local_x_axis'*star_vectors_now;
+    local_y = local_y_axis'*star_vectors_now;
+    local_z = field_axis'*star_vectors_now;
+
+    in_front = local_z>eps;
+    if any(in_front)
+        local_image_x_mm = -system_focal_length_mm* ...
+            local_x(in_front)./local_z(in_front);
+        local_image_y_mm = system_focal_length_mm* ...
+            local_y(in_front)./local_z(in_front);
+
+        pixel_x(star_indices(in_front)) = ...
+            detector_center_px(1)+local_image_x_mm/pixel_size_mm;
+        pixel_y(star_indices(in_front)) = ...
+            detector_center_px(2)-local_image_y_mm/pixel_size_mm;
+    end
+end
+end
+
