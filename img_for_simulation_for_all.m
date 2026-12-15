@@ -17,7 +17,7 @@ close all;
 %   4. 图3按检出新星且继续选场的轮次统计平均耗时，排除终止轮。
 %
 %   5. 新版图4对比正确率、共同正确样本的追加开启数、第三星获取次数及计算时间。
-%   6. 图5显示主方法相对各对照少开、持平、多开的比例。new2 图6显示计算耗时分解。
+%   6. 图5显示各选通策略相对顺序扫描少开、持平、多开的比例。new2 图6显示计算耗时分解。
 %      图4和图5采用仿真保存的配对统计，不受 correct_only 设置影响。
 %
 % 显示设置
@@ -161,17 +161,17 @@ if is_new2
     grouped_methods(vertcat(stats.mean_policy_ms),methods,colors,labels, ...
         '全部样本的平均策略耗时（不含共享初始化）','时间（ms）');
 
-    fig_rates = figure('Name','多步预测相对其余六种策略的开启次数','NumberTitle','off', ...
+    fig_rates = figure('Name','六种选通策略相对顺序扫描的开启次数','NumberTitle','off', ...
         'Color','w','Position',[80 85 1060 810]);
     for j = 1:3
         ax = subplot(3,1,j);
-        rates = stats(j).win_tie_loss_pct;
+        rates = serial_rates(stats(j));
         bars = barh(ax,1:6,rates,'stacked','EdgeColor','none');
         bars(1).FaceColor = [0.14 0.63 0.51];
         bars(2).FaceColor = [0.79 0.83 0.87];
         bars(3).FaceColor = [0.94 0.47 0.25];
-        set(ax,'YTick',1:6,'YTickLabel',methods(2:end),'YDir','reverse','XLim',[0 100],'Box','off');
-        title(ax,sprintf('%s  多步预测相对各对照的开启次数（共同正确 n = %d）',labels{j},counts(j)));
+        set(ax,'YTick',1:6,'YTickLabel',methods(1:end-1),'YDir','reverse','XLim',[0 100],'Box','off');
+        title(ax,sprintf('%s  各策略相对顺序扫描的开启次数（七种方法共同正确 n = %d）',labels{j},counts(j)));
         if j==1
             legend(ax,bars,{'少开','持平','多开'},'Location','northoutside','Orientation','horizontal','Box','off');
         end
@@ -229,13 +229,14 @@ elseif all(cellfun(@(key) isfield(data.(key),'paired'),names))
         end
         legend(ax,bars,stats(1).methods,'Location','southoutside','Orientation','horizontal','Box','off');
     end
-    fig_rates = figure('Name','位置增益的开启次数对比','NumberTitle','off', ...
+    fig_rates = figure('Name','各增益策略相对顺序扫描的开启次数','NumberTitle','off', ...
         'Color','w','Position',[110 150 1100 460]);
     for k = 1:2
         ax = subplot(1,2,k);
         rates = nan(3,3);
         for j = 1:3
-            rates(j,:) = stats(j).win_tie_loss_pct(k,:);
+            by_method = serial_rates(stats(j));
+            rates(j,:) = by_method(k,:);
         end
         bars = bar(ax,1:3,rates,'stacked','EdgeColor','none');
         bars(1).FaceColor = [0.07 0.53 0.44];
@@ -243,7 +244,7 @@ elseif all(cellfun(@(key) isfield(data.(key),'paired'),names))
         bars(3).FaceColor = [0.86 0.36 0.17];
         set(ax,'XTick',1:3,'XTickLabel',labels,'YLim',[0 100],'Box','off');
         ylabel(ax,'共同正确样本占比（%）');
-        title(ax,['位置增益相对' stats(1).methods{k+1}]);
+        title(ax,[stats(1).methods{k} '相对顺序扫描']);
         legend(ax,bars,{'少开','持平','多开'},'Location','southoutside','Orientation','horizontal','Box','off');
         for j = 1:3
             if n(j)==0
@@ -258,6 +259,19 @@ elseif all(cellfun(@(key) isfield(data.(key),'paired'),names))
             end
         end
     end
+end
+
+function rates = serial_rates(D)
+% new1 和 new2 均将顺序扫描放在最后一列。只使用所有方法共同正确的组。
+% 旧版 win_tie_loss_pct 以第一列为主体，需从逐组追加开启数重新计算。
+assert(strcmp(D.methods{end},'顺序扫描') && size(D.additional,2)==numel(D.methods), ...
+    '策略列与顺序扫描基准不一致，请检查结果文件。');
+X = D.additional(logical(D.common(:)),:);
+rates = nan(numel(D.methods)-1,3);
+if isempty(X), return; end
+% 同组初始开启数一致，顺序扫描减去各策略的追加开启数即为节省数量。
+delta = X(:,end)-X(:,1:end-1);
+rates = 100*[mean(delta>0,1)' mean(delta==0,1)' mean(delta<0,1)'];
 end
 
 function grouped_methods(values,methods,colors,labels,heading,unit)
