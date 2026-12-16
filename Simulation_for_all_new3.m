@@ -915,12 +915,21 @@ if any(direct)
     near(direct) = cellfun(@(v) v(:),extra(:),'UniformOutput',false);
 end
 q = repelem((1:n)',cellfun(@numel,near(:)));
+% n=1时repelem的标量输入可能生成行向量，统一为每颗星一行。
+q = q(:);
 id = vertcat(near{:});
+id = id(:);
+assert(numel(q)==numel(id),'候选编号与邻域星表索引数量不一致。');
 d2 = sum((V(id,:)-Z(q,:)).^2,2);
 edge = false(n,1);
 edge(q(abs(d2-a{4}^2)<1e-13)) = true;
 sel = find(d2<=a{4}^2);
-[~,ord] = sortrows([q(sel) d2(sel)],[1 2]);
+if isempty(sel)
+    % 整批无有效球冠星时由原投影函数统一生成空缓存并处理临界点。
+    [P,maps] = project_set(T,a(1:16),c.response);
+    return;
+end
+[~,ord] = sortrows([reshape(q(sel),[],1) reshape(d2(sel),[],1)],[1 2]);
 sel = sel(ord); q = q(sel); id = id(sel);
 A = reshape(T,9,n)'; v = V(id,:);
 u = sum(A(q,[1 4 7]).*v,2); b = sum(A(q,[2 5 8]).*v,2);
@@ -1103,6 +1112,15 @@ assert(max(abs(P(:)-Q(:)))<1e-11 && P(1,25)>0 && ~any(Q(3,:)),'批量检出概�
 for k = 1:3
     assert(isequal(maps{k}.valid_field_star_count,fast{k}.valid_field_star_count));
     assert(isequal(sort(maps{k}.catalog_id(maps{k}.pixel_valid)),sort(fast{k}.catalog_id)));
+end
+% 单独送入单姿态，覆盖新星匹配后仅剩一个候选、树回退和空球冠。
+anchors = [1 7 1];
+for k = 1:3
+    [one,one_map] = predict_batch(T(:,:,k),c,anchors(k));
+    assert(isequal(size(one),[1 49]) && max(abs(one-P(k,:)))<1e-11, ...
+        '单候选重投影概率与逐姿态结果不一致。');
+    assert(isequal(one_map{1}.valid_field_star_count,maps{k}.valid_field_star_count), ...
+        '单候选重投影视场计数不一致。');
 end
 c.gate = 1e-6;
 [B,~] = triangle_fit(c.V([1 2 4],:),c,db);
