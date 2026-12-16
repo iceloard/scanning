@@ -19,13 +19,15 @@ close all;
 %   6. 与真值对比，统计识别正确率、姿态误差、计算时间和视场开启次数。
 %
 % 输出
-%   Simulation_for_all_results.mat 已存在时，新结果文件名会附加时间戳。
+%   Simulation_for_all_results_0.5mag.mat 已存在时先备份再更新。
 %   result_05px、result_10px、result_15px 分别保存三档噪声下的结果。
 %   cases 保存各组明细，comparison 为逐组对比表，summary 汇总当前噪声的结果。
 %   history 各列为视场编号、增益、新增星数、剩余候选数、下一视场和处理时间（ms）。
 %   batch_summary 汇总全部测试的耗时。运行 img_for_simulation_for_all.m 可查看图像。
 % =========================================================================
 
+% noise_mag 为单星测量标准差，文件名随参数变化。预测始终使用未加噪的星表。
+% 本版本的选场策略不使用实测星等，保留带噪观测用于跨版本配对。
 %% 1. 参数设置
 batch_clock = tic;
 root_dir = fileparts(mfilename('fullpath'));
@@ -33,13 +35,15 @@ if isempty(root_dir), root_dir = pwd; end
 sample_count = 1000;
 sigma_list = [0.5 1 1.5];
 seed = 1209;
+noise_mag = 0.5; % 单星H星等测量误差标准差（mag）
+validateattributes(noise_mag,{'numeric'},{'real','scalar','finite','positive'});
+cfg.mag_sigma = noise_mag;
+cfg.mag_seed = seed+1;
 print_each = true;  % false 时仍保存全部逐组对比
 stop_count = 4;
 response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
-out_file = fullfile(root_dir,'Simulation_for_all_results.mat');
-if isfile(out_file)
-    out_file = fullfile(root_dir,['Simulation_for_all_results_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
-end
+result_stem = sprintf('Simulation_for_all_results_%gmag',noise_mag);
+out_file = fullfile(root_dir,[result_stem '.mat']);
 input_file = locate_file_one_test_1210('GET_atti_in_2_star_candidates.mat',root_dir);
 data = load(input_file,'noisy_star_data','attitude_all_deg','star_data_parameters');
 assert(numel(data.noisy_star_data)>=sample_count && size(data.attitude_all_deg,1)>=sample_count, ...
@@ -143,6 +147,7 @@ for group_id = 1:3
     cfg.tol = 3*sqrt(2)*atand(sigma*cfg.pitch/cfg.focal);
     cfg.gate = 2*sin(atan(5*sigma*cfg.pitch/cfg.focal)/2);
     % 共用标准正态样本以便配对比较，分别缩放，绝不累加前一档噪声。
+    cfg.mag_stream = RandStream('mt19937ar','Seed',cfg.mag_seed);
     stream = RandStream('mt19937ar','Seed',seed);
     fprintf('\n噪声 %.1f px，探测器每轴标准差 %.6f mm，双星角距门限 %.6f°\n', ...
         sigma,sigma*pixel_size_mm,cfg.tol);
@@ -168,6 +173,9 @@ for group_id = 1:3
     G.pair_tolerance_deg = cfg.tol;
     G.fit_gate_px = 5*sigma;
     G.seed = seed;
+    G.noise_mag = noise_mag;
+    G.mag_sigma = cfg.mag_sigma;
+    G.mag_seed = cfg.mag_seed;
     G.stop_count = stop_count;
     G.response = response;
     G.star_data_parameters = star_data_parameters;
@@ -188,12 +196,17 @@ end
 result_05px = groups{1};
 result_10px = groups{2};
 result_15px = groups{3};
+batch_summary.noise_mag = noise_mag;
 batch_summary.setup_s = setup_s;
 batch_summary.input_file = input_file;
 batch_summary.catalog_file = catalog_file;
 batch_summary.wall_before_save_s = toc(batch_clock);
 batch_summary.gain_compute_s = sum(cellfun(@(g) g.summary.gain_compute_s,groups));
 batch_summary.n_trials = 3*sample_count;
+if isfile(out_file)
+    backup = fullfile(root_dir,[result_stem '_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
+    copyfile(out_file,backup);
+end
 save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
 fprintf('\n%d 次测试，增益法计算合计 %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
     batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,toc(batch_clock),out_file);
@@ -250,7 +263,16 @@ r.noise.delta_detector_mm = r.noise.delta_px*c.pitch;
 r.noise.delta_front_mm = [x1(valid)-x0(valid) y1(valid)-y0(valid)];
 r.noise.noisy_front_mm = [reshape(double(s.x_mm_original(valid)),[],1) reshape(double(s.y_mm_original(valid)),[],1)] + r.noise.delta_front_mm;
 r.noise.valid_after_noise = seen(valid);
-obs = [f(seen) xn(seen) yn(seen)];
+% 所有原始星点各加一次独立的高斯星等误差。像素越界的星仍保留记录，不参与观测。
+% 独立随机流保证三个版本和三档质心噪声共用同一组星等误差，不改变像素噪声序列。
+mag0 = double(s.magnitude(:));
+assert(numel(mag0)==numel(f) && all(isfinite(mag0)),'原始星等缺失或无效。');
+r.noise.delta_mag_all = c.mag_sigma*randn(c.mag_stream,numel(f),1);
+r.noise.observed_mag_all = mag0+r.noise.delta_mag_all;
+% 以下两个字段与 source_index 和 delta_px 对齐，兼容原有有效星点索引。
+r.noise.delta_mag = r.noise.delta_mag_all(valid);
+r.noise.observed_mag = r.noise.observed_mag_all(valid);
+obs = [f(seen) xn(seen) yn(seen) r.noise.observed_mag_all(seen)];
 clock0 = tic;
 fields = unique(obs(:,1));
 if numel(fields)<2

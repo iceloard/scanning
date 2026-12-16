@@ -7,7 +7,8 @@ close all;
 % 读取三档质心噪声的仿真结果，保留原有三图，新版结果另显示三种策略的对比。
 %
 % 输入与准备
-%   自动按 new2、new1、原版的顺序查找结果。new2 的图1到图3以多步预测为主方法。
+%   自动查找同一 noise_mag 的三版结果，优先显示 new2 详细图，并增加跨版本对比。
+%   未找到带标签结果时仅显示旧版单文件，不混入跨版本对比。
 %   指定 result_name 可手动选择旧版或带时间戳的结果文件。
 %
 % 处理流程
@@ -27,24 +28,31 @@ close all;
 % =========================================================================
 
 %% 1. 参数设置
-result_name = '';  % 空值自动选择
+noise_mag = 0.5; % 单星星等标准差（mag）
+result_name = '';  % 空值自动对比，指定文件名则仅绘制该文件
 correct_only = true;  % false 时也纳入得到唯一姿态但匹配错误的组
 root_dir = fileparts(mfilename('fullpath'));
+version_files = cell(1,3);
+stems = {'Simulation_for_all_results','Simulation_for_all_results_new1','Simulation_for_all_results_new2'};
 if isempty(result_name)
-    candidates = {'Simulation_for_all_results_new2.mat','Simulation_for_all_results_new1.mat','Simulation_for_all_results.mat'};
-else
-    candidates = {result_name};
-end
-result_file = '';
-for i = 1:numel(candidates)
-    paths = {fullfile(root_dir,candidates{i}),fullfile(pwd,candidates{i}),which(candidates{i})};
-    for k = 1:numel(paths)
-        if ~isempty(paths{k}) && isfile(paths{k})
-            result_file = paths{k};
-            break;
-        end
+    for i = 1:3
+        filename = sprintf('%s_%gmag.mat',stems{i},noise_mag);
+        version_files{i} = locate_result(root_dir,filename);
+        if isempty(version_files{i}), fprintf('缺少 %s\n',filename); end
     end
-    if ~isempty(result_file), break; end
+    found = find(~cellfun(@isempty,version_files));
+    if isempty(found)
+        warning('未找到 %g mag 结果，仅尝试显示旧版单文件，未进行跨版本对比。',noise_mag);
+        for i = 3:-1:1
+            result_file = locate_result(root_dir,[stems{i} '.mat']);
+            if ~isempty(result_file), break; end
+        end
+    else
+        result_file = version_files{found(end)};
+    end
+else
+    found = [];
+    result_file = locate_result(root_dir,result_name);
 end
 assert(~isempty(result_file),'未找到仿真结果，请核对 result_name 和脚本目录。');
 names = {'result_05px','result_10px','result_15px'};
@@ -259,6 +267,108 @@ elseif all(cellfun(@(key) isfield(data.(key),'paired'),names))
             end
         end
     end
+end
+
+%% 跨版本对比，仅配对使用相同星等噪声的结果
+if numel(found)>=2
+    version_compare = compare_versions(version_files,found,data,names,noise_mag,colors,labels);
+elseif numel(found)==1
+    fprintf('仅找到一个 %g mag 文件，已绘制详细图，生成其他版本后可自动对比。\n',noise_mag);
+end
+
+function file = locate_result(root,name)
+file = '';
+paths = {fullfile(root,name),fullfile(pwd,name),which(name)};
+for i = 1:numel(paths)
+    if ~isempty(paths{i}) && isfile(paths{i})
+        file = paths{i};
+        return;
+    end
+end
+end
+
+function V = compare_versions(files,found,primary,names,sigma,colors,labels)
+titles = {'原版 二元增益','new1 位置增益','new2 多步预测'};
+V.methods = [titles(found) {'顺序扫描'}];
+V.files = files(found);
+V.noise_mag = sigma;
+cols = numel(found)+1;
+V.success_pct = nan(3,cols);
+V.mean_additional = nan(3,cols);
+V.mean_policy_ms = nan(3,cols);
+V.mean_compute_ms = nan(3,cols);
+V.common_n = zeros(1,3);
+for j = 1:3
+    ref = primary.(names{j});
+    [idx,order] = sort([ref.cases.index]);
+    ref_cases = ref.cases(order);
+    assert(~isempty(idx) && numel(unique(idx))==numel(idx),'样本编号为空或有重复。');
+    ok = false(numel(idx),cols);
+    added = nan(numel(idx),cols);
+    policy = added; total = added;
+    for v = 1:cols
+        if v<cols-1
+            tmp = load(files{found(v)},names{j});
+            group = tmp.(names{j});
+        else
+            group = ref;
+        end
+        assert(isfield(group,'noise_mag') && group.noise_mag==sigma && group.sigma_px==ref.sigma_px, ...
+            '噪声参数不一致，不能进行跨版本对比。');
+        [ids,ord] = sort([group.cases.index]);
+        cases = group.cases(ord);
+        assert(isequal(ids,idx),'各版本的样本编号不一致，请使用同一批星图。');
+        if v<cols-1
+            for k = 1:numel(idx)
+                a = cases(k); b = ref_cases(k);
+                assert(isequaln(a.true_deg,b.true_deg) && isequaln(a.noise,b.noise) && ...
+                    isequal(a.initial_fields,b.initial_fields) && ...
+                    isequal(a.serial.open_order,b.serial.open_order) && a.serial.correct==b.serial.correct, ...
+                    '%.1f px 组样本 %d 的姿态、带噪观测或顺序对照不一致。',ref.sigma_px,ids(k));
+            end
+        end
+        if v==cols
+            method = [cases.serial];
+        else
+            method = [cases.gain];
+        end
+        ok(:,v) = [method.correct]';
+        added(:,v) = [method.open_count]'-arrayfun(@(x) numel(x.initial_fields),cases(:));
+        policy(:,v) = 1000*[method.policy_s]';
+        total(:,v) = 1000*[method.compute_s]';
+    end
+    common = all(ok,2);
+    V.common_n(j) = nnz(common);
+    V.common_ids{j} = idx(common);
+    V.success_pct(j,:) = 100*mean(ok,1);
+    V.mean_policy_ms(j,:) = mean(policy,1);
+    V.mean_compute_ms(j,:) = mean(total,1);
+    if any(common)
+        V.mean_additional(j,:) = mean(added(common,:),1);
+    end
+end
+V.saved_vs_serial = V.mean_additional(:,end)-V.mean_additional(:,1:end-1);
+figure('Name',sprintf('跨版本对比  星等噪声 %g mag',sigma),'NumberTitle','off', ...
+    'Color','w','Position',[60 80 1200 760]);
+subplot(2,2,1);
+grouped_methods(V.success_pct,V.methods,colors,labels,'全部样本的唯一正确识别率','正确率（%）');
+xlim([0 105]);
+subplot(2,2,2);
+grouped_methods(V.mean_additional,V.methods,colors,labels, ...
+    sprintf('共同正确样本追加开启数量（n = %d / %d / %d）',V.common_n),'平均开启数量（个）');
+subplot(2,2,3);
+grouped_methods(V.mean_policy_ms,V.methods,colors,labels,'平均策略耗时（不含初始化）','时间（ms）');
+subplot(2,2,4);
+grouped_methods(V.mean_compute_ms,V.methods,colors,labels,'平均总计算时间（含初始化）','时间（ms）');
+sgtitle(sprintf('星等噪声标准差 %g mag，各版主策略与顺序扫描对比',sigma));
+fprintf('\n%g mag 跨版本对比，顺序扫描取自 %s\n',sigma,titles{found(end)});
+for j = 1:3
+    fprintf('%s 共同正确 %d 组，相对顺序扫描平均少开',labels{j},V.common_n(j));
+    for k = 1:cols-1
+        fprintf('  %s %+.3f 个',V.methods{k},V.saved_vs_serial(j,k));
+    end
+    fprintf('\n');
+end
 end
 
 function rates = serial_rates(D)

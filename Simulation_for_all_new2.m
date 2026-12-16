@@ -22,7 +22,7 @@ close all;
 %   6. 与真值对比，统计识别正确率、姿态误差、计算时间和视场开启次数。
 %
 % 输出
-%   结果写入 Simulation_for_all_results_new2.mat。已有同名结果先备份再更新。
+%   结果写入 Simulation_for_all_results_new2_0.5mag.mat。已有同名结果先备份再更新。
 %   cases(k).gain 为多步预测，.joint 为联合加权，.angular 为角距加权，
 %   .uniform 为等权最大检出，.position 为位置增益，.binary 为二元增益，.serial 为顺序。
 %   paired 保存七种方法按相同样本对齐的统计，comparison 仍为主方法与顺序法的对照。
@@ -34,6 +34,8 @@ close all;
 %   batch_summary 汇总全部测试的耗时。运行 img_for_simulation_for_all.m 可查看图像。
 % =========================================================================
 
+% noise_mag 为单星测量标准差，文件名随参数变化。预测始终使用未加噪的星表。
+% 联合加权和多步预测使用实际开启的初始视场中的带噪星等。
 %% 1. 参数设置
 self_test_only = false;
 test_position_gain();
@@ -48,7 +50,9 @@ if isempty(root_dir), root_dir = pwd; end
 sample_count = 1000;
 sigma_list = [0.5 1 1.5];
 seed = 1209;
-cfg.mag_sigma = 0.5; % 单星H星等测量标准差，单位 mag
+noise_mag = 0.5; % 单星H星等测量误差标准差（mag）
+validateattributes(noise_mag,{'numeric'},{'real','scalar','finite','positive'});
+cfg.mag_sigma = noise_mag;
 cfg.mag_seed = seed+1;
 cfg.top_k = 8; % 多步预测备选视场数
 cfg.horizon = 3; % 最大预测步数 1~3
@@ -59,7 +63,8 @@ assert(isfinite(cfg.mag_sigma) && cfg.mag_sigma>0 && ismember(cfg.horizon,1:3) &
 progress_step = 50;  % 每档每完成50组刷新一次进度，逐组结果保存在MAT文件中
 stop_count = 4;
 response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
-out_file = fullfile(root_dir,'Simulation_for_all_results_new2.mat');
+result_stem = sprintf('Simulation_for_all_results_new2_%gmag',noise_mag);
+out_file = fullfile(root_dir,[result_stem '.mat']);
 input_file = locate_file_one_test_1210('GET_atti_in_2_star_candidates.mat',root_dir);
 data = load(input_file,'noisy_star_data','attitude_all_deg','star_data_parameters');
 assert(numel(data.noisy_star_data)>=sample_count && size(data.attitude_all_deg,1)>=sample_count, ...
@@ -191,6 +196,7 @@ for group_id = 1:3
     G.fit_gate_px = 5*sigma;
     G.position_gate_px = cfg.position_gate_px;
     G.seed = seed;
+    G.noise_mag = noise_mag;
     G.mag_sigma = cfg.mag_sigma;
     G.mag_seed = cfg.mag_seed;
     G.top_k = cfg.top_k;
@@ -217,6 +223,7 @@ end
 result_05px = groups{1};
 result_10px = groups{2};
 result_15px = groups{3};
+batch_summary.noise_mag = noise_mag;
 batch_summary.setup_s = setup_s;
 batch_summary.input_file = input_file;
 batch_summary.catalog_file = catalog_file;
@@ -224,7 +231,7 @@ batch_summary.wall_before_save_s = toc(batch_clock);
 batch_summary.gain_compute_s = sum(cellfun(@(g) g.summary.gain_compute_s,groups));
 batch_summary.n_trials = 3*sample_count;
 if isfile(out_file)
-    backup = fullfile(root_dir,['Simulation_for_all_results_new2_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
+    backup = fullfile(root_dir,[result_stem '_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
     copyfile(out_file,backup);
 end
 save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
@@ -311,13 +318,16 @@ r.noise.delta_detector_mm = r.noise.delta_px*c.pitch;
 r.noise.delta_front_mm = [x1(valid)-x0(valid) y1(valid)-y0(valid)];
 r.noise.noisy_front_mm = [reshape(double(s.x_mm_original(valid)),[],1) reshape(double(s.y_mm_original(valid)),[],1)] + r.noise.delta_front_mm;
 r.noise.valid_after_noise = seen(valid);
-% 从同一原始星等生成模拟测量值。不同质心噪声下对所有原始有效星按相同顺序抽样。
+% 所有原始星点各加一次独立的高斯星等误差。像素越界的星仍保留记录，不参与观测。
+% 独立随机流保证三个版本和三档质心噪声共用同一组星等误差，不改变像素噪声序列。
 mag0 = double(s.magnitude(:));
-assert(numel(mag0)==numel(f) && all(isfinite(mag0(valid))),'原始星等缺失或无效。');
-r.noise.delta_mag = c.mag_sigma*randn(c.mag_stream,nnz(valid),1);
-mag0(valid) = mag0(valid)+r.noise.delta_mag;
-r.noise.observed_mag = mag0(valid);
-obs = [f(seen) xn(seen) yn(seen) mag0(seen)];
+assert(numel(mag0)==numel(f) && all(isfinite(mag0)),'原始星等缺失或无效。');
+r.noise.delta_mag_all = c.mag_sigma*randn(c.mag_stream,numel(f),1);
+r.noise.observed_mag_all = mag0+r.noise.delta_mag_all;
+% 以下两个字段与 source_index 和 delta_px 对齐，兼容原有有效星点索引。
+r.noise.delta_mag = r.noise.delta_mag_all(valid);
+r.noise.observed_mag = r.noise.observed_mag_all(valid);
+obs = [f(seen) xn(seen) yn(seen) r.noise.observed_mag_all(seen)];
 clock0 = tic;
 fields = unique(obs(:,1));
 if numel(fields)<2
