@@ -4,7 +4,7 @@ close all;
 
 %% img_for_simulation_for_all
 % =========================================================================
-% 默认读取新版new3的11种策略，兼容原12种策略。无new3文件时回退到同星等噪声的new2七种基准。
+% 默认优先显示new3加速结果，兼容原new3和new2。独立串行另行配对，不混入原选场基准。
 % 将 noise_mag 设为与仿真相同的星等噪声标准差。图1至图3由main_key指定主方法。
 %
 % 处理流程
@@ -28,9 +28,13 @@ close all;
 noise_mag = 0.5; % 单星星等标准差（mag）
 correct_only = true;  % false 时也纳入得到唯一姿态但匹配错误的组
 root_dir = fileparts(mfilename('fullpath'));
-result_version = 'auto'; % 'auto'、'new3'或'new2'，每次只读取一个文件
-main_key = 'auto'; % 新版默认combined，可选 absolute、bias、complete、prescreen、joint 等
-assert(any(strcmp(result_version,{'auto','new2','new3'})),'请检查result_version。');
+result_version = 'auto'; % 'auto'、'fast'、'new3'或'new2'，每次只读取一个文件
+main_key = 'auto'; % 加速版默认bounded，可选 absolute、bias、complete、prescreen、joint 等
+fast_name = sprintf('Simulation_for_all_results_new3_%gmag_fast.mat',noise_mag);
+if strcmp(result_version,'auto') && ~isempty(locate_result(root_dir,fast_name))
+    result_version = 'fast';
+end
+assert(any(strcmp(result_version,{'auto','fast','new2','new3'})),'请检查result_version。');
 if strcmp(result_version,'auto')
     result_version = 'new3';
     if isempty(locate_result(root_dir,sprintf('Simulation_for_all_results_new3_%gmag.mat',noise_mag)))
@@ -38,8 +42,10 @@ if strcmp(result_version,'auto')
         fprintf('未找到对应的new3文件，尝试显示new2七种策略。\n');
     end
 end
-is_new3 = strcmp(result_version,'new3');
+accelerated = strcmp(result_version,'fast');
+is_new3 = accelerated || strcmp(result_version,'new3');
 result_name = sprintf('Simulation_for_all_results_%s_%gmag.mat',result_version,noise_mag);
+if accelerated, result_name = fast_name; end
 result_file = locate_result(root_dir,result_name);
 assert(~isempty(result_file),'未找到 %s，请运行对应版本的仿真。',result_name);
 names = {'result_05px','result_10px','result_15px'};
@@ -50,6 +56,10 @@ if revised
     expected_keys = {'gain','joint','angular','uniform','absolute','bias','complete','prescreen','progressive','combined','serial'};
 elseif is_new3
     expected_keys = [expected_keys(1:end-1) {'adaptive','coverage','distinct','progressive','magadapt','serial'}];
+end
+if accelerated
+    expected_keys = [expected_keys(1:end-1) {'batch','bounded','serial'}];
+    if strcmp(main_key,'auto'), main_key = 'bounded'; end
 end
 if strcmp(main_key,'auto')
     if revised, main_key = 'combined'; else, main_key = 'gain'; end
@@ -227,7 +237,7 @@ if revised
 
     figure('Name','第三星累计检出率','NumberTitle','off','Color','w','Position',[65 95 1360 530]);
     % 省略与完整投影预期等价的加速版本，另图报告一致性。
-    ids = [11 4 3 2 5 6 7];
+    ids = [numel(methods) 4 3 2 5 6 7];
     for j = 1:3
         subplot(1,3,j);
         stairs(0:49,[zeros(1,numel(ids));stats(j).cdf(:,ids)],'LineWidth',1.4);
@@ -254,6 +264,56 @@ if revised
     grouped_methods([vertcat(stats.abs_project_pct) vertcat(stats.abs_time_pct)], ...
         {'两级少投影','渐进少投影','两级时间降幅','渐进时间降幅'},colors,labels, ...
         '相对完整绝对星等（负值表示增加）','降幅（%）');
+end
+
+if accelerated
+    S = [data.result_05px.speed data.result_10px.speed data.result_15px.speed];
+    method_names = S(1).names;
+    reused = false;
+    for j = 1:3
+        g = data.(names{j});
+        reused = reused || any(g.reused(:));
+        fprintf('%s 复用 %d 项，新增 %d 项，独立串行比较共同正确 %d 组。\n', ...
+            labels{j},nnz(g.reused),nnz(~g.reused),nnz(S(j).common));
+        for k = 1:2
+            bad = find(S(j).order(:,k) | S(j).match(:,k) | S(j).precision(:,k));
+            if ~isempty(bad)
+                warning('%s %s 有 %d 组差异，首个样本 %d。',labels{j},method_names{k},numel(bad),bad(1));
+            end
+        end
+    end
+    suffix = '';
+    if reused, suffix = '（含历史计时）'; end
+    figure('Name','预测加速与精度回归','Color','w','NumberTitle','off','Position',[45 60 1300 780]);
+    subplot(2,2,1);
+    grouped_methods(vertcat(S.ms),method_names,colors,labels,['平均计算时间' suffix],'毫秒');
+    subplot(2,2,2);
+    grouped_methods(vertcat(S.success),method_names,colors,labels,'全部样本唯一正确率','正确率（%）');
+    subplot(2,2,3);
+    grouped_methods(vertcat(S.rms),method_names,colors,labels,'五法共同正确样本的姿态误差均方根','角秒');
+    subplot(2,2,4);
+    bad = zeros(3,6);
+    for j = 1:3
+        bad(j,:) = [sum(S(j).order,1) sum(S(j).match,1) sum(S(j).precision,1)];
+    end
+    grouped_methods(bad,{'批量顺序','渐进顺序','批量匹配','渐进匹配','批量精度','渐进精度'}, ...
+        colors,labels,'相对原完整观测的差异组数（越少越好）','组数');
+    if ~any(bad(:)), xlim([0 1]); text(.16,3,'全部样本通过一致性检查'); end
+    figure('Name','候选预测成本','Color','w','NumberTitle','off','Position',[90 110 1180 520]);
+    subplot(1,2,1);
+    grouped_methods([vertcat(S.projection_ms) vertcat(S.first_ms)], ...
+        {'批量全程投影','渐进全程投影','批量首次决策','渐进首次决策'},colors,labels, ...
+        ['首次决策含初始化，全程投影含补投' suffix],'平均时间（ms）');
+    subplot(1,2,2);
+    grouped_methods(vertcat(S.saving),method_names(1:2),colors,labels, ...
+        ['对照原完整观测，总计算时间降幅' suffix],'降幅（%）');
+    figure('Name','独立串行与预测选场','Color','w','NumberTitle','off','Position',[60 50 1300 785]);
+    for k = 1:numel(stats(1).field_ms)
+        subplot(2,ceil(numel(stats(1).field_ms)/2),k);
+        v = [S(1).total(:,k) S(2).total(:,k) S(3).total(:,k)]';
+        grouped_methods(v,method_names,colors,labels, ...
+            [sprintf('双星就绪后，单视场 %g ms，五法共同正确',stats(1).field_ms(k)) suffix],'计算及追加采集（ms）');
+    end
 end
 
 function plot_rates(stats,methods,labels,against_joint)

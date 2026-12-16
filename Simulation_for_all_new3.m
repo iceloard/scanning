@@ -4,19 +4,17 @@ close all;
 
 %% Simulation_for_all_new3
 % =========================================================================
-% 在相同星图、质心误差及星等误差下比较11种选通策略，每档默认1000组。
-% 1. 对比顺序扫描、等权、角距、星等差、多步预测及原渐进重投影。
-% 2. 比较绝对星等、共同偏差模型、完整观测、两级预筛选及绝对星等渐进法。
-% 3. 渐进法从原始双星候选独立分批投影，不读取完整投影或真实星号。
-%    发现新星后，先以弦长必要条件筛查未投影候选，再逐一验证剩余候选。
-% 4. 正确率和计算时间统计全部样本，开启数及串行采集估时统计共同正确样本。
-% 5. 保存三档结果供 img_for_simulation_for_all 显示。自检模式不需要外部数据。
-% =========================================================================
+% 1. 优先复用同条件new3、new2逐样本结果，核对噪声、姿态和相机参数。
+% 2. 从星对索引建立邻域表，按批筛选球冠、前端圆形视场和后端像素。
+% 3. 完整观测批量法与渐进法均对照原完整观测，记录开场、匹配及姿态差异。
+% 4. 独立串行对照从第三星开始按角距匹配，不使用双星候选重投影。
+% 5. 合并保存到new3_%gmag_fast.mat，原MAT不改写。历史与本次计时分开标记。
 %% 1. 参数设置
 self_test_only = false;
 
 test_new2();
 test_new3();
+test_fast();
 if self_test_only
     fprintf('new2及new3选场自检通过。\n');
     return;
@@ -48,7 +46,14 @@ progress_step = 50;  % 每档每完成50组刷新一次进度，逐组结果保�
 stop_count = 4;
 response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
 result_stem = sprintf('Simulation_for_all_results_new3_%gmag',noise_mag);
+reuse_history = true; % false 时重新测量所有方法，便于同机计时
+reuse_fast = true; % 若本版本已经计算过，也跳过匹配的加速实验
+source_files = {[result_stem '.mat'],sprintf('Simulation_for_all_results_new2_%gmag.mat',noise_mag)};
+result_stem = [result_stem '_fast'];
 out_file = fullfile(root_dir,[result_stem '.mat']);
+if reuse_fast, source_files = [{[result_stem '.mat']} source_files]; end
+if ~reuse_history, source_files = {}; end
+group_names = {'result_05px','result_10px','result_15px'};
 input_file = locate_file_one_test_1210('GET_atti_in_2_star_candidates.mat',root_dir);
 data = load(input_file,'noisy_star_data','attitude_all_deg','star_data_parameters');
 assert(numel(data.noisy_star_data)>=sample_count && size(data.attitude_all_deg,1)>=sample_count, ...
@@ -142,6 +147,9 @@ cfg.mag = catalog_mag;
 % 任意阵列内星对角距不超过两倍检索半径，另留噪声及搜索门限余量。
 fprintf('建立H4星对角距索引...\n');
 pair_index = build_index(catalog_vectors,catalog_searcher,2*catalog_search_radius_deg+0.1);
+t_index = tic;
+cfg.fast = fast_index(pair_index,cfg,2*catalog_search_radius_deg+0.1);
+batch_summary.neighbor_s = toc(t_index);
 setup_s = toc(batch_clock);
 total_trials = numel(sigma_list)*sample_count;
 groups = cell(1,3);
@@ -159,9 +167,11 @@ for group_id = 1:3
     msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',0,sample_count,done,total_trials,100*done/total_trials);
     fprintf('噪声 %.1f px  本档 / 总进度  %s',sigma,msg);
     progress_len = length(msg);
+    old = {};
+    old = read_history(source_files,root_dir,group_names{group_id},cfg,seed,star_data_parameters);
     rows = cell(sample_count,1);
     for k = 1:sample_count
-        r = run_case(data.noisy_star_data{k},double(data.attitude_all_deg(k,:)),cfg,pair_index,stream);
+        r = run_case(data.noisy_star_data{k},double(data.attitude_all_deg(k,:)),cfg,pair_index,stream,old,k);
         r.index = k;
         rows{k} = r;
         if mod(k,progress_step)==0 || k==sample_count
@@ -176,7 +186,8 @@ for group_id = 1:3
     G = struct();
     G.opt = cfg.opt;
     G.bias_seed = seed+2;
-    G.schema = 'new3_photometry_v2';
+    G.schema = 'new3_batch_v1';
+    G.history_files = cellfun(@(h) h.path,old,'UniformOutput',false);
     G.sigma_px = sigma;
     G.detector_sigma_mm = sigma*pixel_size_mm;
     G.pair_tolerance_deg = cfg.tol;
@@ -202,8 +213,11 @@ for group_id = 1:3
         'SavedFull','SavedSerial','Gain_s','Serial_s'});
     G.summary = summarize_group(G.cases);
     G.paired = compare_methods(G.cases,cfg.opt);
+    G.speed = speed_report(G.cases,G.paired);
+    G.reused = vertcat(G.cases.source)>0;
     G.summary.wall_s = toc(group_clock);
     groups{group_id} = G;
+    old = {};
 
 end
 result_05px = groups{1};
@@ -216,21 +230,35 @@ batch_summary.catalog_file = catalog_file;
 batch_summary.wall_before_save_s = toc(batch_clock);
 batch_summary.gain_compute_s = sum(cellfun(@(g) g.summary.gain_compute_s,groups));
 batch_summary.n_trials = 3*sample_count;
-if isfile(out_file)
+all_cached = isfile(out_file) && all(cellfun(@(g) all(g.reused(:)),groups));
+if ~all_cached && isfile(out_file)
     backup = fullfile(root_dir,[result_stem '_' datestr(now,'yyyymmdd_HHMMSSFFF') '.mat']);
     copyfile(out_file,backup);
 end
-save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
+if ~all_cached
+    save(out_file,'result_05px','result_10px','result_15px','batch_summary','-v7.3');
+else
+    fprintf('全部结果已存在，未重复写入。\n');
+end
 wall_with_save_s = toc(batch_clock);
 fprintf('\n================ 最终分析 ================\n');
 for j = 1:numel(groups)
     report_group(groups{j});
 end
-fprintf('\n%d 次测试，多步法计算合计 %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
+fprintf('\n%d 次测试，多步法计算合计（含历史值） %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
     batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,wall_with_save_s,out_file);
 
 function report_group(G)
 D = G.paired;
+S = G.speed;
+fprintf('\n%.1f px，复用 %d 项，新算 %d 项。原始计时来自历史文件时仅作参考。\n', ...
+    G.sigma_px,nnz(G.reused),nnz(~G.reused));
+for k = 1:2
+    fprintf('%s vs 完整观测 | 顺序差异 %d | 匹配差异 %d | 精度异常 %d | 平均时间降幅 %+.2f%%\n', ...
+        S.names{k},sum(S.order(:,k)),sum(S.match(:,k)),sum(S.precision(:,k)),S.saving(k));
+    fprintf('  全程投影 %.3f ms，至首次决策或初始终止 %.3f ms。\n',S.projection_ms(k),S.first_ms(k));
+end
+fprintf('独立串行识别率 %.2f%%，平均计算 %.3f ms。\n',S.success(end),S.ms(end));
 fprintf('\n--- %.1f px，星等噪声 %.2f mag，%d 组，耗时 %.3f s ---\n', ...
     G.sigma_px,G.mag_sigma,numel(G.cases),G.summary.wall_s);
 fprintf('平均初始化分项（ms） 星对查询 %.3f，TRIAD %.3f，初始重投影 %.3f，空场判断 %.3f\n',D.mean_init_ms);
@@ -296,7 +324,8 @@ end
 ix = lo;
 end
 
-function r = run_case(s,truth,c,db,stream)
+
+function r = run_case(s,truth,c,db,stream,old,kcase)
 f = double(s.field_id(:));
 x = double(s.pixel_x_original(:)); y = double(s.pixel_y_original(:));
 valid = logical(s.pixel_valid(:)) & f>=1 & f<=49 & f==fix(f) & ...
@@ -342,20 +371,78 @@ r.initial_stars = size(initial,1);
 rays = pixel_to_camera_vector_h4(initial(:,2),initial(:,3),initial(:,1), ...
     true(size(initial,1),1),c.ray{:});
 prefix_s = toc(clock0);
-[R,pairs,P,cache,r.n_raw,r.n_after_empty,r.init_ms] = initialize(initial(:,1),rays,r.empty_fields,c,db);
-r.n_initial = size(pairs,1);
-r.shared_s = toc(clock0);
-c.initial_mag = initial(:,4);
-
-c.initial_fields = initial(:,1);
-c.empty = r.empty_fields;
 [keys,~,modes] = strategies();
-out = cell(1,numel(keys));
+out = cell(1,numel(keys)); source = zeros(1,numel(keys)+1);
+prior = []; blind = [];
+for h = 1:numel(old)
+    G = old{h}.group;
+    if numel(G.cases)<kcase, continue; end
+    z = G.cases(kcase);
+    if z.index~=kcase || ~isequaln(z.true_deg,truth) || ~isequal(z.initial_fields,r.initial_fields) || ...
+            ~isequal(z.empty_fields,r.empty_fields) || ~isequal(z.initial_stars,r.initial_stars)
+        continue;
+    end
+    if ~isfield(z.noise,'common_mag'), z.noise.common_mag = 0; end
+    if ~isequaln(z.noise,r.noise), continue; end
+    if isfield(z,'observed_xy') && ~isequaln(z.observed_xy,obs(:,1:3)), continue; end
+    modern = isfield(G,'schema') && any(strcmp(G.schema,{'new3_photometry_v2','new3_batch_v1'}));
+    if modern && isempty(prior), prior = z; end
+    for j = 1:numel(keys)
+        if ~isempty(out{j}) || ~isfield(z,keys{j}), continue; end
+        if ~modern && ~ismember(modes(j),[0 3 4 5 6]), continue; end
+        if modern && modes(j)==13 && G.opt.bias_model~=c.opt.bias_model, continue; end
+        if modern && modes(j)==15 && G.opt.threshold~=c.opt.threshold, continue; end
+        if modern && ismember(modes(j),[11 16 17]) && G.opt.batch~=c.opt.batch, continue; end
+        out{j} = z.(keys{j}); source(j) = h;
+    end
+    if isempty(blind) && modern && isfield(z,'blind')
+        blind = z.blind; source(end) = h;
+    end
+end
+r.source = source;
+r.observed_xy = obs(:,1:3);
+base = modes<17;
+if isempty(prior) || any(cellfun(@isempty,out(base)))
+    t = tic;
+    [R,pairs,P,cache,r.n_raw,r.n_after_empty,r.init_ms] = initialize(initial(:,1),rays,r.empty_fields,c,db);
+    r.n_initial = size(pairs,1);
+    r.shared_s = prefix_s+toc(t);
+else
+    r.n_raw = prior.n_raw; r.n_after_empty = prior.n_after_empty;
+    r.init_ms = prior.init_ms; r.n_initial = prior.n_initial; r.shared_s = prior.shared_s;
+end
+c.initial_mag = initial(:,4); c.initial_fields = initial(:,1); c.empty = r.empty_fields;
 init = repmat(r.shared_s,size(keys));
 raw_pairs = zeros(0,2);
 for j = 1:numel(keys)
+    if ~isempty(out{j}), continue; end
     mode = modes(j);
-    if any(mode==[11 15 16])
+    if mode>=17
+        % 两种加速方法独立计时，不能借用旧的完整投影。
+        projection_timer(-1);
+        fc = c; fc.projection{17} = c.fast;
+        if mode==17 && r.initial_stars==2 && last<49
+            t = tic;
+            [T,B,prob,maps] = initialize(initial(:,1),rays,r.empty_fields,fc,db,17);
+            init(j) = prefix_s+toc(t);
+            if ~isempty(B)
+                out{j} = scan(17,last,start_rows,obs,rays,T,B,prob,maps,fc);
+                out{j}.projection_s = projection_timer();
+                continue;
+            end
+        end
+        if mode==17 && ~isempty(out{j-1})
+            out{j} = out{j-1}; init(j) = init(j-1);
+            if source(j-1)>0, init(j) = out{j-1}.compute_s-out{j-1}.policy_s; end
+        else
+            t = tic;
+            [T,B,prob,maps,nraw] = initialize(initial(:,1),rays,r.empty_fields,fc,db);
+            init(j) = prefix_s+toc(t);
+            out{j} = scan(14,last,start_rows,obs,rays,T,B,prob,maps,fc);
+            out{j}.projection_s = projection_timer();
+            out{j}.projected = nraw; out{j}.first_projected = nraw;
+        end
+    elseif any(mode==[11 15 16])
         % 仅双星阶段可延迟投影。多星需先做额外匹配和去重。
         if r.initial_stars==2 && last<49 && r.n_raw>0
             t = tic;
@@ -374,11 +461,26 @@ for j = 1:numel(keys)
     end
 end
 % 真值只在全部决策结束后使用，诊断时间不计入任何策略。
+if isempty(blind)
+    blind = serial_triangles(obs,start_rows,last,rays,c,db);
+end
 true_ids = double(s.catalog_index(seen));
 R0 = attitude_to_rotation_h4(deg2rad(truth));
-for j = 1:numel(keys)
-    r.(keys{j}) = evaluate(out{j},truth,R0,true_ids,init(j));
+if source(end)==0
+    blind = evaluate(blind,truth,R0,true_ids,prefix_s);
 end
+r.blind = blind;
+for j = 1:numel(keys)
+    if source(j)>0
+        r.(keys{j}) = out{j};
+    else
+        r.(keys{j}) = evaluate(out{j},truth,R0,true_ids,init(j));
+    end
+end
+if ~isempty(prior)
+    r.rank = prior.rank; r.raw_rank = prior.raw_rank; r.true_in_initial = prior.true_in_initial;
+    r.true_pass = prior.true_pass; r.pass_n = prior.pass_n;
+else
 r.rank = nan(1,5); r.raw_rank = nan(1,4);
 r.true_in_initial = false;
 r.true_pass = NaN; r.pass_n = NaN;
@@ -405,6 +507,7 @@ if r.initial_stars==2
         end
     end
 end
+end
 r.saved_full = 49-r.gain.open_count;
 r.saved_serial = r.serial.open_count-r.gain.open_count;
 r.saved_full_pct = 100*r.saved_full/49;
@@ -412,11 +515,12 @@ r.saved_serial_pct = 100*r.saved_serial/r.serial.open_count;
 end
 
 function [keys,names,modes] = strategies()
-keys = {'gain','joint','angular','uniform','absolute','bias','complete','prescreen','progressive','combined','serial'};
+keys = {'gain','joint','angular','uniform','absolute','bias','complete','prescreen','progressive','combined','batch','bounded','serial'};
 names = {'多步预测','星等差联合','角距加权','等权检出','绝对星等','共同偏差模型',...
-    '完整观测','两级预筛选','星等差渐进','绝对星等渐进','顺序扫描'};
-modes = [6 5 4 3 12 13 14 15 11 16 0];
+    '完整观测','两级预筛选','星等差渐进','绝对星等渐进','批量完整观测','渐进完整观测','顺序扫描'};
+modes = [6 5 4 3 12 13 14 15 11 16 18 17 0];
 end
+
 
 function [R,pairs,P,cache,nraw,nafter,init_ms] = initialize(f,rays,empty,c,db,defer)
 % 枚举前两个非空视场的所有跨场星对。若有额外星点，则验证并按观测顺序去重。
@@ -456,7 +560,7 @@ for i = find(f==fields(1))'
             if i>j, pairs = B(:,[2 1]); end
             return;
         end
-        [prob,maps] = project_set(T,c.projection,c.response);
+        [prob,maps] = predict_batch(T,c,B(:,1));
         init_ms(3) = init_ms(3)+1000*toc(tick_init);
         tick_init = tic;
         keep = cellfun(@(s) ~any(s.valid_field_star_count(empty)>0),maps);
@@ -471,7 +575,7 @@ for i = find(f==fields(1))'
             order = [order extra(:)'];
             [~,T,B] = match_and_fit(rays(order,:),B,maps,id,c.V,c.gate);
             if isempty(B), break; end
-            [prob,maps] = project_set(T,c.projection,c.response);
+            [prob,maps] = predict_batch(T,c,B(:,1));
         end
         if isempty(B), continue; end
         [~,inv_order] = sort(order);
@@ -493,7 +597,7 @@ start = tic;
 remaining = (last+1:49)';
 history = zeros(0,6);
 w = ones(size(pairs,1),1);
-lazy = any(mode==[11 15 16]);
+lazy = any(mode==[11 15 16 17]);
 pending = lazy;
 if pending
     L = pending_set(R,pairs,rays,c.empty,c,mode);
@@ -525,7 +629,7 @@ while isfinite(id)
         else
             w = w(keep).*P(keep,id);
         end
-        [P,cache] = project_set(R,c.projection,c.response);
+        [P,cache] = predict_batch(R,c,pairs(:,1));
     else
         keep = cellfun(@(s) s.valid_field_star_count(id)==0,cache);
         w = w(keep);
@@ -538,7 +642,7 @@ while isfinite(id)
             pending = L.done<numel(L.order);
         end
     end
-    if mode==14 && ~isempty(added) && numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
+    if (mode==14 || mode==17) && ~isempty(added) && numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
         c.initial_mag = obs(rows,4); c.initial_fields = obs(rows,1);
         w = weight_model(pairs,rays,c,14,cache);
     end
@@ -667,6 +771,8 @@ end
 function L = pending_set(R,pairs,rays,empty,c,mode)
 [w,loss] = weight_model(pairs,rays,c,mode,{});
 L.mode = mode;
+L.base = min(loss);
+L.norm = sum(exp(max(-600,-0.5*(loss-L.base))));
 [~,L.anchor] = sort(c.initial_fields);
 if mode==15
     % 两级法先处理门内全部星对，不能证明最优时一次补齐门外星对。
@@ -729,7 +835,7 @@ while L.done<N
         i = L.anchor(1); j = L.anchor(2);
         T = triad_candidate_attitudes_two_star(c.V(L.B(ix,i),:),c.V(L.B(ix,j),:),rays(i,:),rays(j,:));
     end
-    [prob,maps] = project_set(T,c.projection,c.response);
+    [prob,maps] = predict_batch(T,c,L.B(ix,1));
     L.used = L.used+numel(ix);
     keep = cellfun(@(s) ~any(s.valid_field_star_count(L.empty)>0),maps);
     ix = ix(keep);
@@ -737,15 +843,271 @@ while L.done<N
     L.active = [L.active(:);ix(:)];
     R = cat(3,R,T(:,:,keep)); B = [B;L.B(ix,:)];
     P = [P;prob(keep,:)]; cache = [cache;maps(keep)];
-    w = [w(:);L.weights(ix)];
+    if L.mode==17
+        % 完整观测的漏检似然不超过1。未投影项保持绝对星等上界，
+        % 已投影项按固定尺度乘以漏检似然，不能在每批内重新归一化。
+        [~,loss] = weight_model(L.B(ix,:),rays(1:2,:),c,14,maps(keep));
+        L.force = L.force || any(loss-L.base>=1200);
+        w = [w(:);exp(max(-600,-.5*(loss-L.base)))/L.norm];
+    else
+        w = [w(:);L.weights(ix)];
+    end
 end
 % 恢复基准法的候选顺序，避免平局时由批次顺序改变结果。
 [~,ix] = sort(L.active);
 R = R(:,:,ix); B = B(ix,:); P = P(ix,:); cache = cache(ix); w = w(ix);
-if L.force && numel(w)>1, w = weight_model(B,rays(1:2,:),c,L.mode,{}); end
+if L.force && numel(w)>1
+    mode = L.mode;
+    if mode==17, mode = 14; end
+    w = weight_model(B,rays(1:2,:),c,mode,cache);
+end
 end
 
 
+
+function F = fast_index(db,c,max_angle)
+% 利用已有无序星对生成双向邻接表，包括锚星本身。无需保存每个星对的旋转模板。
+V = c.V; n = size(V,1); B = double(db.pairs);
+F.near = accumarray([B(:,1);B(:,2);(1:n)'],[B(:,2);B(:,1);(1:n)'],[n 1],@(v){v(:)});
+F.radius = 2*sind(max_angle/2);
+a = c.projection;
+F.Z = normalize_rows_one_test_1210([-a{5}/a{10} a{6}/a{10} ones(49,1)]);
+F.X = normalize_rows_one_test_1210([ones(49,1) zeros(49,2)]-F.Z(:,1).*F.Z);
+F.Y = normalize_rows_one_test_1210(cross(F.Z,F.X,2));
+end
+
+function [P,maps] = predict_batch(T,c,anchor)
+% 对每个候选先在锚星邻域内按原球冠精筛，再做前端圆形视场及后端像素判定。
+% 球冠超出锚星邻域则直接查询KD树。无效星不参与权重和匹配，缓存只需有效星。
+a = c.projection;
+if numel(a)<17 || size(T,3)==0
+    [P,maps] = project_set(T,a,c.response);
+    return;
+end
+tick = tic;
+F = a{17}; n = size(T,3);
+P = zeros(n,49); maps = cell(n,1);
+for start = 1:512:n
+    ix = start:min(start+511,n);
+    [pb,mb] = project_block(T(:,:,ix),c,anchor(ix),F);
+    P(ix,:) = pb; maps(ix) = mb;
+end
+projection_timer(toc(tick));
+end
+
+function seconds = projection_timer(value)
+% 每种加速算法开始前清零，累计首批、补投和新星重拟合后的全部批量投影。
+persistent elapsed
+if nargin>0
+    if isempty(elapsed) || value<0, elapsed = 0; else, elapsed = elapsed+value; end
+end
+seconds = elapsed;
+end
+
+function [P,maps] = project_block(T,c,anchor,F)
+a = c.projection; V = c.V; n = size(T,3);
+Z = normalize_rows_one_test_1210(reshape(T(3,:,:),3,n)');
+near = F.near(anchor(:));
+% 弦长三角不等式保证未查建表范围之外的星不会进入球冠。
+direct = sqrt(sum((Z-V(anchor(:),:)).^2,2))+a{4}>=F.radius-1e-10;
+if any(direct)
+    extra = rangesearch(a{3},Z(direct,:),a{4}+1e-10);
+    near(direct) = cellfun(@(v) v(:),extra(:),'UniformOutput',false);
+end
+q = repelem((1:n)',cellfun(@numel,near(:)));
+id = vertcat(near{:});
+d2 = sum((V(id,:)-Z(q,:)).^2,2);
+edge = false(n,1);
+edge(q(abs(d2-a{4}^2)<1e-13)) = true;
+sel = find(d2<=a{4}^2);
+[~,ord] = sortrows([q(sel) d2(sel)],[1 2]);
+sel = sel(ord); q = q(sel); id = id(sel);
+A = reshape(T,9,n)'; v = V(id,:);
+u = sum(A(q,[1 4 7]).*v,2); b = sum(A(q,[2 5 8]).*v,2);
+z = sum(A(q,[3 6 9]).*v,2);
+x = -a{10}*u./z; y = a{10}*b./z;
+col = round(x/a{8})+a{9}; row = round(-y/a{8})+a{9};
+edge(q(abs(abs(x/a{8}-round(x/a{8}))-.5)<1e-11 | ...
+    abs(abs(y/a{8}-round(y/a{8}))-.5)<1e-11)) = true;
+sel = find(z>0 & col>=1 & col<=7 & row>=1 & row<=7);
+f = (row(sel)-1)*7+col(sel);
+d2 = (x(sel)-a{5}(f)).^2+(y(sel)-a{6}(f)).^2;
+edge(q(sel(abs(d2-a{7}^2)<1e-10))) = true;
+inside = d2<=a{7}^2; f = f(inside); sel = sel(inside);
+v = [u(sel) b(sel) z(sel)];
+zz = sum(F.Z(f,:).*v,2);
+px = a{13}(1)-a{11}*sum(F.X(f,:).*v,2)./zz/a{12};
+py = a{13}(2)-a{11}*sum(F.Y(f,:).*v,2)./zz/a{12};
+edge(q(sel(abs(px-1)<1e-7 | abs(px-a{14})<1e-7 | abs(py-1)<1e-7 | abs(py-a{15})<1e-7))) = true;
+ok = zz>eps & px>=1 & px<=a{14} & py>=1 & py<=a{15};
+sel = sel(ok); f = f(ok); q = q(sel); id = id(sel);
+f = f(:); q = q(:); id = id(:);
+x = reshape(x(sel),[],1); y = reshape(y(sel),[],1); mag = reshape(c.mag(id),[],1);
+s = struct('field_id',f,'magnitude',mag,'x_mm',x,'y_mm',y);
+p = detection(s,true(size(f)),a,c.response);
+counts = accumarray([q f],ones(numel(q),1),[n 49]);
+P = 1-accumarray([q f],1-p,[n 49],@prod,1);
+offset = [0;cumsum(sum(counts,2))]; maps = cell(n,1);
+for k = 1:n
+    at = (offset(k)+1:offset(k+1))';
+    if isempty(at)
+        m.field_id = zeros(0,1); m.catalog_id = zeros(0,1); m.pixel_valid = false(0,1);
+        m.valid_field_star_count = zeros(49,1);
+        m.x_mm = zeros(0,1); m.y_mm = zeros(0,1); m.magnitude = zeros(0,1);
+        maps{k} = m; continue;
+    end
+    m.field_id = f(at); m.catalog_id = id(at); m.pixel_valid = true(numel(at),1);
+    m.valid_field_star_count = counts(k,:)';
+    m.x_mm = x(at); m.y_mm = y(at); m.magnitude = mag(at);
+    maps{k} = m;
+end
+% 接近舍入或像素边界的候选沿用原逐姿态投影。
+if any(edge)
+    [pe,me] = project_set(T(:,:,edge),a(1:16),c.response);
+    P(edge,:) = pe; maps(edge) = me;
+end
+end
+
+function old = read_history(files,root,name,c,seed,params)
+old = {};
+for k = 1:numel(files)
+    path = locate_file_one_test_1210(files{k},root,true);
+    if isempty(path), continue; end
+    try
+        tmp = load(path,name);
+        g = tmp.(name);
+        assert(g.sigma_px==c.sigma && g.seed==seed && g.mag_seed==c.mag_seed && ...
+            g.noise_mag==c.mag_sigma && g.stop_count==c.stop && g.fit_gate_px==5*c.sigma && ...
+            g.pair_tolerance_deg==c.tol && isequaln(g.star_data_parameters,params) && ...
+            isequal(g.response,c.response) && g.horizon==c.horizon && ...
+            g.top_k==c.top_k && g.miss_cost==c.miss_cost && isfield(g.cases,'noise'), ...
+            '噪声、相机、随机种子、匹配参数或预测设置不一致');
+        old{end+1} = struct('group',g,'path',path);
+    catch ex
+        fprintf('跳过 %s 的 %s，%s\n',path,name,ex.message);
+    end
+end
+end
+
+function a = serial_triangles(obs,rows,last,rays,c,db)
+% 独立串行基线。只在获得三颗及以上星时查询星对索引和解算，不使用空场或投影。
+t = tic; id = last; history = zeros(0,2);
+B = zeros(0,numel(rows)); R = zeros(3,3,0);
+if numel(rows)>=3, [B,R] = triangle_fit(rays,c,db); end
+while id<49 && size(B,1)~=1 && numel(rows)<c.stop
+    id = id+1;
+    add = find(obs(:,1)==id);
+    history(end+1,:) = [id numel(add)];
+    if isempty(add), continue; end
+    rows = [rows;add];
+    rays = [rays;pixel_to_camera_vector_h4(obs(add,2),obs(add,3),obs(add,1),true(numel(add),1),c.ray{:})];
+    if numel(rows)>=3, [B,R] = triangle_fit(rays,c,db); end
+end
+a.policy_s = toc(t);
+a.rows = rows; a.catalog_ids = B; a.R = R; a.n_candidates = size(B,1);
+a.open_order = 1:id; a.open_count = id; a.additional = id-last;
+a.n_stars = numel(rows); a.field_hits = history;
+end
+
+function [B,R] = triangle_fit(rays,c,db)
+% 以最大角距星对为锚，保留所有满足两两弦长约束的一对一匹配。
+m = size(rays,1);
+[i,j] = find(triu(true(m),1));
+[~,k] = min(sum(rays(i,:).*rays(j,:),2));
+order = [i(k) j(k) setdiff(1:m,[i(k) j(k)])];
+rays = rays(order,:); V = c.V; tol = 2*c.gate+1e-12;
+for j = 2:m
+    d = norm(rays(1,:)-rays(j,:));
+    lo = lower_bound(db.angle,2*asind(max(0,d-tol)/2)-1e-9);
+    hi = lower_bound(db.angle,2*asind(min(2,d+tol)/2)+1e-9)-1;
+    Q = db.pairs(lo:hi,:); Q = [Q;Q(:,[2 1])];
+    if j==2
+        B = Q;
+    else
+        Q = Q(ismember(Q(:,1),B(:,1)),:);
+        [p,q] = find(B(:,1)==Q(:,1)');
+        p = p(:); q = q(:);
+        C = Q(q,2); C = C(:);
+        keep = true(numel(p),1);
+        for h = 2:j-1
+            d = norm(rays(h,:)-rays(j,:));
+            keep = keep & B(p,h)~=C & abs(sqrt(sum((V(B(p,h),:)-V(C,:)).^2,2))-d)<=tol;
+        end
+        B = [B(p(keep),:) C(keep)];
+    end
+    if isempty(B), B = zeros(0,m); R = zeros(3,3,0); return; end
+end
+R = zeros(3,3,size(B,1)); ok = false(size(B,1),1);
+for k = 1:size(B,1)
+    v = V(B(k,:),:);
+    [U,~,W] = svd(rays'*v);
+    T = U*diag([1 1 sign(det(U*W'))])*W';
+    ok(k) = max(sum((rays-v*T').^2,2))<=c.gate^2;
+    R(:,:,k) = T;
+end
+[~,inv] = sort(order); B = B(ok,inv); R = R(:,:,ok);
+end
+
+function S = speed_report(rows,D)
+S.names = {'批量完整观测','渐进完整观测','原完整观测','多步预测','独立串行'};
+keys = {'batch','bounded','complete','gain','blind'};
+ref = [rows.complete];
+for j = 1:numel(keys)
+    A = [rows.(keys{j})];
+    S.correct(:,j) = [A.correct]';
+    S.compute_ms(:,j) = 1000*[A.compute_s]';
+    S.additional(:,j) = [A.additional]';
+    S.error(:,j) = [A.error_arcsec]';
+    if j<=2
+        S.order(:,j) = arrayfun(@(a,b) ~isequal(a.open_order,b.open_order),A,ref)';
+        S.match(:,j) = arrayfun(@(a,b) ~isequal(a.catalog_ids,b.catalog_ids),A,ref)';
+        S.precision(:,j) = arrayfun(@different_solution,A,ref)';
+        S.projected(:,j) = [A.projected]';
+        S.projection_ms(j) = mean([A.projection_s])*1000;
+        S.first_ms(j) = mean([A.compute_s]-[A.policy_s]+[A.first_decision_ms]/1000)*1000;
+    end
+end
+S.success = mean(S.correct,1)*100;
+S.ms = mean(S.compute_ms,1);
+S.saving = 100*(1-S.ms(1:2)/max(eps,S.ms(3)));
+S.common = all(S.correct,2);
+S.rms = sqrt(mean(S.error(S.common,:).^2,1));
+S.total = mean(S.compute_ms(S.common,:),1)'+mean(S.additional(S.common,:),1)'*D.field_ms;
+S.failed = any(S.order | S.match | S.precision,1);
+end
+
+function bad = different_solution(a,b)
+bad = a.correct~=b.correct || a.n_candidates~=b.n_candidates;
+if bad, return; end
+for k = 1:a.n_candidates
+    if ~all(isfinite(reshape(a.R(:,:,k),[],1))) || ...
+            rotation_error_arcsec(a.R(:,:,k),b.R(:,:,k))>1e-5
+        bad = true; return;
+    end
+end
+end
+
+function test_fast()
+% 小星表回归测试，覆盖局部邻域、树回退、同场多星、空场和逐像素有效性。
+c.V = normalize_rows_one_test_1210([0 0 1;.001 -.002 1;-.01 .01 1; ...
+    -.02 -.01 1;.02 .03 1;.1 0 1;0 0 -1]);
+c.mag = (1:7)'/2; c.response = [4 .35 .8 .5];
+tree = KDTreeSearcher(c.V); db = build_index(c.V,tree,6);
+x = mod((0:48)',7)-3; y = 3-floor((0:48)'/7);
+c.projection = {c.V,c.mag,tree,2*sind(1.4),x,y,.48,1,4,100,300,.02,[320 256],640,512,7};
+T = cat(3,eye(3),eye(3),[1 0 0;0 0 -1;0 1 0]);
+[P,maps] = project_set(T,c.projection,c.response);
+c.projection{17} = fast_index(db,c,6);
+[Q,fast] = predict_batch(T,c,[1;7;1]);
+assert(max(abs(P(:)-Q(:)))<1e-11 && P(1,25)>0 && ~any(Q(3,:)),'批量检出概率自检失败。');
+for k = 1:3
+    assert(isequal(maps{k}.valid_field_star_count,fast{k}.valid_field_star_count));
+    assert(isequal(sort(maps{k}.catalog_id(maps{k}.pixel_valid)),sort(fast{k}.catalog_id)));
+end
+c.gate = 1e-6;
+[B,~] = triangle_fit(c.V([1 2 4],:),c,db);
+assert(ismember([1 2 4],B,'rows'),'独立串行三角匹配自检失败。');
+end
 function test_new3()
 c.opt = struct('bias_model',.5,'threshold',11.345,'batch',2);
 c.tol = .003; c.mag_sigma = .5;
@@ -1457,5 +1819,6 @@ for field_id_now = unique_field_id
     end
 end
 end
+
 
 
