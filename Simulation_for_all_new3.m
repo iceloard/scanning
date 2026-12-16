@@ -1019,42 +1019,90 @@ a.n_stars = numel(rows); a.field_hits = history;
 end
 
 function [B,R] = triangle_fit(rays,c,db)
-% 以最大角距星对为锚，保留所有满足两两弦长约束的一对一匹配。
-m = size(rays,1);
+% 最大角距星对确定锚星。按角距区间宽度决定扩展顺序，解算仍采用原观测顺序。
+m = size(rays,1); V = c.V; tol = 2*c.gate+1e-12;
+B = zeros(0,m); R = zeros(3,3,0);
+if m<3 || any(~isfinite(rays(:))), return; end
 [i,j] = find(triu(true(m),1));
 [~,k] = min(sum(rays(i,:).*rays(j,:),2));
 order = [i(k) j(k) setdiff(1:m,[i(k) j(k)])];
-rays = rays(order,:); V = c.V; tol = 2*c.gate+1e-12;
+rays = rays(order,:);
+D = zeros(m); first = zeros(1,m); last = zeros(1,m);
 for j = 2:m
-    d = norm(rays(1,:)-rays(j,:));
-    lo = lower_bound(db.angle,2*asind(max(0,d-tol)/2)-1e-9);
-    hi = lower_bound(db.angle,2*asind(min(2,d+tol)/2)+1e-9)-1;
-    Q = db.pairs(lo:hi,:); Q = [Q;Q(:,[2 1])];
-    if j==2
-        B = Q;
-    else
-        Q = Q(ismember(Q(:,1),B(:,1)),:);
-        [p,q] = find(B(:,1)==Q(:,1)');
-        p = p(:); q = q(:);
-        C = Q(q,2); C = C(:);
-        keep = true(numel(p),1);
-        for h = 2:j-1
-            d = norm(rays(h,:)-rays(j,:));
-            keep = keep & B(p,h)~=C & abs(sqrt(sum((V(B(p,h),:)-V(C,:)).^2,2))-d)<=tol;
-        end
-        B = [B(p(keep),:) C(keep)];
+    for h = 1:j-1
+        D(h,j) = norm(rays(h,:)-rays(j,:));
+        D(j,h) = D(h,j);
     end
-    if isempty(B), B = zeros(0,m); R = zeros(3,3,0); return; end
+    d = D(1,j);
+    first(j) = lower_bound(db.angle,2*asind(max(0,d-tol)/2)-1e-9);
+    last(j) = lower_bound(db.angle,2*asind(min(2,d+tol)/2)+1e-9)-1;
+    if last(j)<first(j), return; end
 end
-R = zeros(3,3,size(B,1)); ok = false(size(B,1),1);
-for k = 1:size(B,1)
-    v = V(B(k,:),:);
-    [U,~,W] = svd(rays'*v);
-    T = U*diag([1 1 sign(det(U*W'))])*W';
-    ok(k) = max(sum((rays-v*T').^2,2))<=c.gate^2;
-    R(:,:,k) = T;
+[~,cols] = sort(last(2:m)-first(2:m)+1);
+cols = reshape(cols+1,1,[]);
+seed = cols(1);
+% 限制的是每批读取的星对数，不截断候选。仅同一个锚星的匹配可继续扩展。
+block = 16384;
+for lo = first(seed):block:last(seed)
+    pair = db.pairs(lo:min(lo+block-1,last(seed)),:);
+    [anchors,~,group] = unique([pair(:,1);pair(:,2)]);
+    pools = cell(numel(anchors),m);
+    pools(:,seed) = accumarray(group,[pair(:,2);pair(:,1)], ...
+        [numel(anchors) 1],@(v){v(:)});
+    alive = true(numel(anchors),1);
+    for col = cols(2:end)
+        % 逐块查找同锚星的邻星，避免生成候选数乘星对数的逻辑矩阵。
+        active = find(alive);
+        pieces = cell(numel(active),1);
+        for pos = first(col):block:last(col)
+            pair = db.pairs(pos:min(pos+block-1,last(col)),:);
+            [found,g] = ismember([pair(:,1);pair(:,2)],anchors(active));
+            if ~any(found), continue; end
+            other = [pair(:,2);pair(:,1)];
+            [targets,~,bins] = unique(g(found));
+            hits = accumarray(bins(:),other(found),[numel(targets) 1],@(v){v(:)});
+            for u = 1:numel(targets)
+                t = targets(u);
+                pieces{t} = [pieces{t};hits{u}];
+            end
+        end
+        pools(active,col) = pieces;
+        alive(active) = ~cellfun(@isempty,pieces);
+        if ~any(alive), break; end
+    end
+    % 深度优先逐星验证，未完成的部分匹配仅占一条路径。
+    for t = find(alive)'
+        path0 = zeros(1,m); path0(1) = anchors(t);
+        extend_triangle(1,path0,pools(t,:));
+    end
 end
-[~,inv] = sort(order); B = B(ok,inv); R = R(:,:,ok);
+[~,inv] = sort(order);
+B = B(:,inv);
+
+    function extend_triangle(depth,ids,choices)
+        slot = cols(depth);
+        candidates = choices{slot}(:);
+        for previous = cols(1:depth-1)
+            star = ids(previous);
+            residual = abs(sqrt(sum((V(candidates,:)-V(star,:)).^2,2))-D(previous,slot));
+            candidates = candidates(candidates~=star & residual<=tol);
+            if isempty(candidates), return; end
+        end
+        for candidate = candidates'
+            ids(slot) = candidate;
+            if depth<numel(cols)
+                extend_triangle(depth+1,ids,choices);
+            else
+                v = V(ids,:);
+                [U,~,W] = svd(rays'*v);
+                T = U*diag([1 1 sign(det(U*W'))])*W';
+                if max(sum((rays-v*T').^2,2))<=c.gate^2
+                    B(end+1,:) = ids;
+                    R(:,:,size(B,1)) = T;
+                end
+            end
+        end
+    end
 end
 
 function S = speed_report(rows,D)
@@ -1125,6 +1173,11 @@ end
 c.gate = 1e-6;
 [B,~] = triangle_fit(c.V([1 2 4],:),c,db);
 assert(ismember([1 2 4],B,'rows'),'独立串行三角匹配自检失败。');
+target = [4 2 1 5];
+[B,R] = triangle_fit(c.V(target,:),c,db);
+assert(ismember(target,B,'rows') && size(R,3)==size(B,1),'四星匹配顺序自检失败。');
+[B,R] = triangle_fit(eye(3),c,db);
+assert(isequal(size(B),[0 3]) && isempty(R),'无可行星对自检失败。');
 end
 function test_new3()
 c.opt = struct('bias_model',.5,'threshold',11.345,'batch',2);
