@@ -4,7 +4,7 @@ close all;
 
 %% img_for_simulation_for_all
 % =========================================================================
-% 默认读取new3的12种策略。无new3文件时回退到同星等噪声的new2七种基准。
+% 默认读取新版new3的11种策略，兼容原12种策略。无new3文件时回退到同星等噪声的new2七种基准。
 % 将 noise_mag 设为与仿真相同的星等噪声标准差。图1至图3由main_key指定主方法。
 %
 % 处理流程
@@ -29,7 +29,7 @@ noise_mag = 0.5; % 单星星等标准差（mag）
 correct_only = true;  % false 时也纳入得到唯一姿态但匹配错误的组
 root_dir = fileparts(mfilename('fullpath'));
 result_version = 'auto'; % 'auto'、'new3'或'new2'，每次只读取一个文件
-main_key = 'gain'; % 图1至图3，可选 gain、adaptive、coverage、distinct、progressive、magadapt 等
+main_key = 'auto'; % 新版默认combined，可选 absolute、bias、complete、prescreen、joint 等
 assert(any(strcmp(result_version,{'auto','new2','new3'})),'请检查result_version。');
 if strcmp(result_version,'auto')
     result_version = 'new3';
@@ -45,8 +45,14 @@ assert(~isempty(result_file),'未找到 %s，请运行对应版本的仿真。',
 names = {'result_05px','result_10px','result_15px'};
 data = load(result_file,names{:});
 expected_keys = {'gain','joint','angular','uniform','position','binary','serial'};
-if is_new3
+revised = is_new3 && isfield(data.result_05px.paired,'cdf');
+if revised
+    expected_keys = {'gain','joint','angular','uniform','absolute','bias','complete','prescreen','progressive','combined','serial'};
+elseif is_new3
     expected_keys = [expected_keys(1:end-1) {'adaptive','coverage','distinct','progressive','magadapt','serial'}];
+end
+if strcmp(main_key,'auto')
+    if revised, main_key = 'combined'; else, main_key = 'gain'; end
 end
 main_idx = find(strcmp(expected_keys,main_key),1);
 assert(~isempty(main_idx),'当前文件不包含所选的main_key。');
@@ -182,12 +188,12 @@ if is_new3
     figure('Name','新方法相对联合加权的追加开启数','NumberTitle','off','Color','w', ...
         'Position',[110 70 1100 800]);
     plot_rates(stats,methods,labels,true);
-    figure('Name','渐进重投影与完整联合加权','Color','w','NumberTitle','off', ...
+    figure('Name','星等差渐进重投影与完整联合加权','Color','w','NumberTitle','off', ...
         'Position',[90 130 1150 485]);
     subplot(1,2,1);
     grouped_methods([vertcat(stats.first_saved_pct) vertcat(stats.projection_saved_pct) ...
         vertcat(stats.time_saved_pct)],{'首次选场前少投影','含补投累计少投影','总计算时间降幅'}, ...
-        colors,labels,'相对完整联合加权（负值表示增加）','降幅（%）');
+        colors,labels,'星等差渐进法相对完整联合加权（负值表示增加）','降幅（%）');
     subplot(1,2,2);
     ids = find(ismember(expected_keys,{'joint','progressive'}));
     times = vertcat(stats.mean_compute_ms);
@@ -204,10 +210,56 @@ if is_new3
     end
 end
 
+if revised
+    figure('Name','初始双星候选与第三星检出','NumberTitle','off','Color','w','Position',[55 60 1330 840]);
+    subplot(2,2,1);
+    grouped_methods(vertcat(stats.mean_rank),stats(1).rank_names,colors,labels, ...
+        '空场筛选后真候选平均排名（仅真候选保留组）','排名（越小越好）');
+    subplot(2,2,2);
+    grouped_methods(vertcat(stats.top1),stats(1).rank_names,colors,labels, ...
+        sprintf('真候选排第一（含并列），真候选缺失 %d / %d / %d 组',[stats.missing_n]),'占保留组比例（%）');
+    subplot(2,2,3);
+    grouped_methods(vertcat(stats.first_pct),methods,colors,labels, ...
+        sprintf('首个追加视场命中第三星（n = %d / %d / %d）',[stats.search_n]),'命中率（%）');
+    subplot(2,2,4);
+    grouped_methods(vertcat(stats.three_pct),methods,colors,labels, ...
+        '前三次追加开启内找到第三星（未找到计失败）','累计检出率（%）');
+
+    figure('Name','第三星累计检出率','NumberTitle','off','Color','w','Position',[65 95 1360 530]);
+    % 省略与完整投影预期等价的加速版本，另图报告一致性。
+    ids = [11 4 3 2 5 6 7];
+    for j = 1:3
+        subplot(1,3,j);
+        stairs(0:49,[zeros(1,numel(ids));stats(j).cdf(:,ids)],'LineWidth',1.4);
+        title(sprintf('%s，初始两星并追加扫描 n = %d',labels{j},stats(j).search_n));
+        xlim([0 49]); ylim([0 101]); grid on;
+        xlabel('追加开启次数'); ylabel('已获得第三星的样本占比（%）');
+        legend(methods(ids),'Location','southeast','Box','off');
+    end
+
+    figure('Name','配对差与分级验证','NumberTitle','off','Color','w','Position',[70 65 1320 810]);
+    for j = 1:3
+        subplot(2,2,j);
+        ids = [1 5 6 7 8 10];
+        errorbar(1:numel(ids),stats(j).delta_mean(ids),stats(j).delta_half(ids), ...
+            'o','Color',colors(j,:),'LineWidth',1.4);
+        yline(0,'--'); grid on;
+        set(gca,'XTick',1:numel(ids),'XTickLabel',methods(ids),'XTickLabelRotation',15);
+        xlim([.5 numel(ids)+.5]); ylabel('平均少开数量（个）');
+        title([labels{j} ' 相对星等差联合（配对均值及近似95%置信区间）']);
+        fprintf('%s | 门内星对 %.2f%%，真星对入门 %.2f%%，两级/渐进与绝对星等不一致 %d / %d 组。\n', ...
+            labels{j},stats(j).kept_pct,stats(j).pass_pct,stats(j).abs_diff);
+    end
+    subplot(2,2,4);
+    grouped_methods([vertcat(stats.abs_project_pct) vertcat(stats.abs_time_pct)], ...
+        {'两级少投影','渐进少投影','两级时间降幅','渐进时间降幅'},colors,labels, ...
+        '相对完整绝对星等（负值表示增加）','降幅（%）');
+end
+
 function plot_rates(stats,methods,labels,against_joint)
 if against_joint
-    ids = 7:numel(methods)-1;
-    base = '联合加权';
+    if isfield(stats(1),'cdf'), ids = 5:numel(methods)-1; else, ids = 7:numel(methods)-1; end
+    base = methods{2};
 else
     ids = 1:numel(methods)-1;
     base = '顺序扫描';

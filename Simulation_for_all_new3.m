@@ -4,9 +4,9 @@ close all;
 
 %% Simulation_for_all_new3
 % =========================================================================
-% 在相同星图、质心误差及星等误差下比较12种选通策略，每档默认1000组。
-% 1. 沿用new2的七种基准，复算共享投影以保证同一次运行内的配对计时。
-% 2. 新增自适应多步、联合覆盖、加权位置区分、渐进重投影、自适应星等。
+% 在相同星图、质心误差及星等误差下比较11种选通策略，每档默认1000组。
+% 1. 对比顺序扫描、等权、角距、星等差、多步预测及原渐进重投影。
+% 2. 比较绝对星等、共同偏差模型、完整观测、两级预筛选及绝对星等渐进法。
 % 3. 渐进法从原始双星候选独立分批投影，不读取完整投影或真实星号。
 %    发现新星后，先以弦长必要条件筛查未投影候选，再逐一验证剩余候选。
 % 4. 正确率和计算时间统计全部样本，开启数及串行采集估时统计共同正确样本。
@@ -14,7 +14,7 @@ close all;
 % =========================================================================
 %% 1. 参数设置
 self_test_only = false;
-test_position_gain();
+
 test_new2();
 test_new3();
 if self_test_only
@@ -30,12 +30,13 @@ seed = 1209;
 noise_mag = 0.5; % 单星H星等测量误差标准差（mag）
 validateattributes(noise_mag,{'numeric'},{'real','scalar','finite','positive'});
 cfg.mag_sigma = noise_mag;
-cfg.opt = struct('low',0.1,'high',0.3,'lambda',0.5,'alpha',0.7, ...
-    'scale',sqrt(2),'batch',32,'field_ms',[10 20 50 100]);
-% scale乘以质心噪声作为预测位置相似度的近似标准差，单位为像素。
+% bias_model为算法假定的共同偏差标准差，bias_injected为每幅图实际注入值。
+% 默认不注入共同偏差，与旧实验共用质心及独立星等误差。
+cfg.opt = struct('bias_model',0.5,'bias_injected',0,'threshold',11.345, ...
+    'batch',32,'field_ms',[10 20 50 100]);
 validateattributes(cfg.opt.batch,{'numeric'},{'scalar','integer','positive'});
-assert(cfg.opt.low>=0 && cfg.opt.high>cfg.opt.low && cfg.opt.high<=1 && ...
-    cfg.opt.alpha>=0 && cfg.opt.alpha<=1 && cfg.opt.scale>0 && cfg.opt.lambda>=0);
+validateattributes([cfg.opt.bias_model cfg.opt.bias_injected cfg.opt.threshold], ...
+    {'numeric'},{'real','finite','nonnegative'});
 cfg.mag_seed = seed+1;
 cfg.top_k = 8; % 多步预测备选视场数
 cfg.horizon = 3; % 最大预测步数 1~3
@@ -148,11 +149,11 @@ for group_id = 1:3
     group_clock = tic;
     sigma = sigma_list(group_id);
     cfg.sigma = sigma;
-    cfg.position_gate_px = 5*sigma; % 用于预测位置相容性，独立于实际定姿残差判定
     cfg.tol = 3*sqrt(2)*atand(sigma*cfg.pitch/cfg.focal);
     cfg.gate = 2*sin(atan(5*sigma*cfg.pitch/cfg.focal)/2);
     % 共用标准正态样本以便配对比较，分别缩放，绝不累加前一档噪声。
     cfg.mag_stream = RandStream('mt19937ar','Seed',cfg.mag_seed);
+    cfg.bias_stream = RandStream('mt19937ar','Seed',seed+2);
     stream = RandStream('mt19937ar','Seed',seed);
     done = (group_id-1)*sample_count;
     msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',0,sample_count,done,total_trials,100*done/total_trials);
@@ -174,11 +175,12 @@ for group_id = 1:3
     end
     G = struct();
     G.opt = cfg.opt;
+    G.bias_seed = seed+2;
+    G.schema = 'new3_photometry_v2';
     G.sigma_px = sigma;
     G.detector_sigma_mm = sigma*pixel_size_mm;
     G.pair_tolerance_deg = cfg.tol;
     G.fit_gate_px = 5*sigma;
-    G.position_gate_px = cfg.position_gate_px;
     G.seed = seed;
     G.noise_mag = noise_mag;
     G.mag_sigma = cfg.mag_sigma;
@@ -243,10 +245,20 @@ end
 fprintf('渐进法对比联合加权，初始候选累计少投影 %.2f%%，平均计算时间减少 %+.2f%%，开启顺序或匹配结果不同 %d 组。\n', ...
     D.projection_saved_pct,D.time_saved_pct,D.mismatch_n);
 fprintf('新方法 | 相对顺序扫描追加开启降幅(%%) | 相对联合加权平均少开 | 少开/持平/多开(%%)\n');
-for j = 7:numel(D.methods)-1
+for j = 5:numel(D.methods)-1
     fprintf('%s | %.2f | %+.3f | %.1f / %.1f / %.1f\n',D.methods{j},D.saved_pct(j), ...
         D.mean_additional(2)-D.mean_additional(j),D.vs_joint_pct(j,:));
 end
+fprintf('双星初始候选中缺少真匹配 %d/%d，进入追加扫描 %d 组。\n',D.missing_n,D.two_n,D.search_n);
+fprintf('首次/前三次检出第三星比例（%%），未找到计失败\n');
+for k = 1:numel(D.keys)
+    fprintf('%s %.2f / %.2f\n',D.methods{k},D.first_pct(k),D.three_pct(k));
+end
+for k = 1:numel(D.rank_names)
+    fprintf('%s 真候选平均排名 %.2f，含并列第一 %.2f%%\n',D.rank_names{k},D.mean_rank(k),D.top1(k));
+end
+fprintf('两级预筛选门内星对比例 %.2f%%，真星对入门比例 %.2f%%（门外保留待验证）。\n',D.kept_pct,D.pass_pct);
+fprintf('预筛选及绝对星等渐进法对比完整绝对星等，顺序或匹配不同 %d / %d 组。\n',D.abs_diff);
 fprintf('多步预测相对完整遍历平均少开 %.3f 个（全部样本）。\n',G.summary.saved_full_mean);
 print_time('多步预测检出新星至下次选场',G.summary.hit_ms);
 print_time('多步预测未检出至下次选场',G.summary.empty_ms);
@@ -309,7 +321,8 @@ r.noise.valid_after_noise = seen(valid);
 mag0 = double(s.magnitude(:));
 assert(numel(mag0)==numel(f) && all(isfinite(mag0)),'原始星等缺失或无效。');
 r.noise.delta_mag_all = c.mag_sigma*randn(c.mag_stream,numel(f),1);
-r.noise.observed_mag_all = mag0+r.noise.delta_mag_all;
+r.noise.common_mag = c.opt.bias_injected*randn(c.bias_stream,1,1);
+r.noise.observed_mag_all = mag0+r.noise.delta_mag_all+r.noise.common_mag;
 % 以下两个字段与 source_index 和 delta_px 对齐，兼容原有有效星点索引。
 r.noise.delta_mag = r.noise.delta_mag_all(valid);
 r.noise.observed_mag = r.noise.observed_mag_all(valid);
@@ -333,56 +346,76 @@ prefix_s = toc(clock0);
 r.n_initial = size(pairs,1);
 r.shared_s = toc(clock0);
 c.initial_mag = initial(:,4);
-a = scan(6,last,start_rows,obs,rays,R,pairs,P,cache,c);
-joint = scan(5,last,start_rows,obs,rays,R,pairs,P,cache,c);
-angular = scan(4,last,start_rows,obs,rays,R,pairs,P,cache,c);
-uniform = scan(3,last,start_rows,obs,rays,R,pairs,P,cache,c);
-position = scan(2,last,start_rows,obs,rays,R,pairs,P,cache,c);
-old = scan(1,last,start_rows,obs,rays,R,pairs,P,cache,c);
-b = scan(0,last,start_rows,obs,rays,R,pairs,P,cache,c);
-adaptive = scan(7,last,start_rows,obs,rays,R,pairs,P,cache,c);
-coverage = scan(8,last,start_rows,obs,rays,R,pairs,P,cache,c);
-distinct = scan(9,last,start_rows,obs,rays,R,pairs,P,cache,c);
-magadapt = scan(10,last,start_rows,obs,rays,R,pairs,P,cache,c);
-% 渐进法只共享观测射线。初始多星需额外匹配和去重，直接走完整联合加权。
-if r.initial_stars==2 && last<49
-    tpartial = tic;
-    [T,B,prob,maps] = initialize(initial(:,1),rays,r.empty_fields,c,db,true);
-    partial_s = prefix_s+toc(tpartial);
-    c.empty = r.empty_fields;
-    if isempty(B)
-        progressive = scan(5,last,start_rows,obs,rays,T,B,prob,maps,c);
-        progressive.projected = 0; progressive.first_projected = 0;
-    else
-        progressive = scan(11,last,start_rows,obs,rays,T,B,prob,maps,c);
-    end
-else
-    progressive = joint;
-    progressive.projected = r.n_raw;
-    progressive.first_projected = r.n_raw;
-    partial_s = r.shared_s;
-end
-% 真值仅在所有决策结束后用于评价。
 
+c.initial_fields = initial(:,1);
+c.empty = r.empty_fields;
+[keys,~,modes] = strategies();
+out = cell(1,numel(keys));
+init = repmat(r.shared_s,size(keys));
+raw_pairs = zeros(0,2);
+for j = 1:numel(keys)
+    mode = modes(j);
+    if any(mode==[11 15 16])
+        % 仅双星阶段可延迟投影。多星需先做额外匹配和去重。
+        if r.initial_stars==2 && last<49 && r.n_raw>0
+            t = tic;
+            [T,B,prob,maps] = initialize(initial(:,1),rays,r.empty_fields,c,db,mode);
+            init(j) = prefix_s+toc(t);
+            raw_pairs = B;
+            out{j} = scan(mode,last,start_rows,obs,rays,T,B,prob,maps,c);
+        else
+            if mode==11, ref = 2; else, ref = 5; end
+            out{j} = out{ref};
+            out{j}.projected = r.n_raw;
+            out{j}.first_projected = r.n_raw;
+        end
+    else
+        out{j} = scan(mode,last,start_rows,obs,rays,R,pairs,P,cache,c);
+    end
+end
+% 真值只在全部决策结束后使用，诊断时间不计入任何策略。
 true_ids = double(s.catalog_index(seen));
 R0 = attitude_to_rotation_h4(deg2rad(truth));
-r.adaptive = evaluate(adaptive,truth,R0,true_ids,r.shared_s);
-r.coverage = evaluate(coverage,truth,R0,true_ids,r.shared_s);
-r.distinct = evaluate(distinct,truth,R0,true_ids,r.shared_s);
-r.magadapt = evaluate(magadapt,truth,R0,true_ids,r.shared_s);
-r.progressive = evaluate(progressive,truth,R0,true_ids,partial_s);
-r.gain = evaluate(a,truth,R0,true_ids,r.shared_s);
-r.joint = evaluate(joint,truth,R0,true_ids,r.shared_s);
-r.angular = evaluate(angular,truth,R0,true_ids,r.shared_s);
-r.uniform = evaluate(uniform,truth,R0,true_ids,r.shared_s);
-r.position = evaluate(position,truth,R0,true_ids,r.shared_s);
-r.binary = evaluate(old,truth,R0,true_ids,r.shared_s);
-r.saved_binary = old.open_count-a.open_count;
-r.serial = evaluate(b,truth,R0,true_ids,r.shared_s);
+for j = 1:numel(keys)
+    r.(keys{j}) = evaluate(out{j},truth,R0,true_ids,init(j));
+end
+r.rank = nan(1,5); r.raw_rank = nan(1,4);
+r.true_in_initial = false;
+r.true_pass = NaN; r.pass_n = NaN;
+if r.initial_stars==2
+    target = reshape(true_ids(start_rows),1,[]);
+    q = find(all(pairs==target,2),1);
+    r.true_in_initial = ~isempty(q);
+    rank_modes = [4 5 12 13 14];
+    if ~isempty(q)
+        for k = 1:5
+            w = weight_model(pairs,rays,c,rank_modes(k),cache);
+            r.rank(k) = 1+nnz(w>w(q));
+        end
+    end
+    if ~isempty(raw_pairs)
+        q = find(all(raw_pairs==target,2),1);
+        for k = 1:4
+            [w,loss] = weight_model(raw_pairs,rays,c,rank_modes(k),{});
+            if ~isempty(q), r.raw_rank(k) = 1+nnz(w>w(q)); end
+            if k==3
+                r.pass_n = nnz(loss<=c.opt.threshold);
+                if ~isempty(q), r.true_pass = double(loss(q)<=c.opt.threshold); end
+            end
+        end
+    end
+end
 r.saved_full = 49-r.gain.open_count;
 r.saved_serial = r.serial.open_count-r.gain.open_count;
 r.saved_full_pct = 100*r.saved_full/49;
 r.saved_serial_pct = 100*r.saved_serial/r.serial.open_count;
+end
+
+function [keys,names,modes] = strategies()
+keys = {'gain','joint','angular','uniform','absolute','bias','complete','prescreen','progressive','combined','serial'};
+names = {'多步预测','星等差联合','角距加权','等权检出','绝对星等','共同偏差模型',...
+    '完整观测','两级预筛选','星等差渐进','绝对星等渐进','顺序扫描'};
+modes = [6 5 4 3 12 13 14 15 11 16 0];
 end
 
 function [R,pairs,P,cache,nraw,nafter,init_ms] = initialize(f,rays,empty,c,db,defer)
@@ -407,6 +440,13 @@ for i = find(f==fields(1))'
         B = [B;B(:,[2 1])];
         nraw = nraw+size(B,1);
         tick_init = tic;
+        if nargin>=6 && defer>=15
+            % 先返回有序星对，在通过分级筛选后按原始星对顺序执行TRIAD。
+            assert(m==2);
+            pairs = B;
+            if i>j, pairs = B(:,[2 1]); end
+            return;
+        end
         T = triad_candidate_attitudes_two_star(c.V(B(:,1),:),c.V(B(:,2),:),rays(i,:),rays(j,:));
         init_ms(2) = init_ms(2)+1000*toc(tick_init);
         tick_init = tic;
@@ -453,23 +493,18 @@ start = tic;
 remaining = (last+1:49)';
 history = zeros(0,6);
 w = ones(size(pairs,1),1);
-pending = mode==11;
+lazy = any(mode==[11 15 16]);
+pending = lazy;
 if pending
-    L = pending_set(R,pairs,rays,c.empty,c);
+    L = pending_set(R,pairs,rays,c.empty,c,mode);
     R = zeros(3,3,0); pairs = zeros(0,2); w = zeros(0,1);
     [L,R,pairs,P,cache,w] = extend_set(L,R,pairs,P,cache,w,remaining,rays,c,false);
     a.first_projected = L.used;
     pending = L.done<numel(L.order);
 elseif mode>=4 && numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
-    w = candidate_weights(pairs,rays,c,mode>=5,mode==10);
+    w = weight_model(pairs,rays,c,mode,cache);
 end
-model = {};
-if mode==9, model = cache; end
-active = (1:numel(w))';
-if mode==2 && numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
-    model = position_model(cache,remaining,c.position_gate_px);
-end
-[id,g] = decide(mode,remaining,w,P,numel(rows),c,model,active);
+[id,g] = decide(mode,remaining,w,P,numel(rows),c);
 a.first_decision_ms = toc(start)*1000;
 while isfinite(id)
     added = find(obs(:,1)==id);
@@ -503,23 +538,18 @@ while isfinite(id)
             pending = L.done<numel(L.order);
         end
     end
-    if mode==9, model = cache; end
-    if mode==2
-        if isempty(added)
-            active = active(keep);
-        elseif numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
-            active = (1:numel(w))';
-            model = position_model(cache,remaining,c.position_gate_px);
-        end
+    if mode==14 && ~isempty(added) && numel(w)>1 && numel(rows)<c.stop && ~isempty(remaining)
+        c.initial_mag = obs(rows,4); c.initial_fields = obs(rows,1);
+        w = weight_model(pairs,rays,c,14,cache);
     end
-    [next,gn] = decide(mode,remaining,w,P,numel(rows),c,model,active);
+    [next,gn] = decide(mode,remaining,w,P,numel(rows),c);
     ms = toc(tick)*1000;
     history(end+1,:) = [id g numel(added) size(pairs,1) next ms];
     if pending, history(end,4) = NaN; end % 未完成筛选时未知准确剩余数
     id = next; g = gn;
 end
 a.policy_s = toc(start);
-if mode==11
+if lazy
     assert(~pending,'仍有未验证的候选姿态。');
     a.projected = L.used;
 end
@@ -544,24 +574,18 @@ a.empty_ms = history(history(:,3)==0 & isfinite(history(:,5)),6);
 a.terminal_ms = sum(history(~isfinite(history(:,5)),6));
 end
 
-function [id,g] = decide(mode,remaining,w,P,n,c,model,active)
+function [id,g] = decide(mode,remaining,w,P,n,c)
 id = NaN; g = NaN;
 if numel(w)<=1 || n>=c.stop || isempty(remaining), return; end
-if mode>=7 && mode<=9
-    [id,g] = new_decision(mode,remaining,w,P,model,c);
-elseif mode>=3
+if mode>=3
     [id,g] = choose_detection(remaining,w,P,mode==6,c);
-elseif mode==2
-    [id,g] = position_gain(remaining,w,P,model,active);
-elseif mode==1
-    t = rank_fields(w/sum(w),P,remaining);
-    id = t.FieldID(1); g = t.Gain_bit(1);
 else
     id = remaining(1);
 end
 end
 
-function [w,loss] = candidate_weights(pairs,rays,c,use_mag,adapt)
+
+function [w,loss] = weight_model(pairs,rays,c,mode,cache)
 % 使用同一个观测星对，避免将共享星点的角距当作独立观测重复计权。
 [i,j] = find(triu(true(size(rays,1)),1));
 cosines = sum(rays(i,:).*rays(j,:),2);
@@ -570,21 +594,38 @@ catalog_cos = sum(c.V(pairs(:,i(k)),:).*c.V(pairs(:,j(k)),:),2);
 residual = acosd(max(-1,min(1,cos_obs)))-acosd(max(-1,min(1,catalog_cos)));
 % c.tol 对应3倍双星角距标准差。
 loss = (residual/(c.tol/3)).^2;
-if use_mag
-    % 消去共同星等偏置。两星时等价于星等差残差除以 sqrt(2)*mag_sigma。
+if mode>=5
     dm = reshape(c.mag(pairs(:)),size(pairs))-c.initial_mag(:)';
-    magloss = sum((dm-mean(dm,2)).^2,2)/c.mag_sigma^2;
-    if nargin>=5 && adapt
-        % 用两类似然的相对信息量调节权重，总系数固定为2。
-        ia = information_weight(loss); im = information_weight(magloss);
-        beta = (im+eps)/(ia+im+2*eps);
-        loss = 2*((1-beta)*loss+beta*magloss);
-    else
-        loss = loss+magloss;
+    mu = mean(dm,2); n = size(dm,2);
+    % 共同偏差的协方差为 sigma^2 I + bias^2 11'，分解为中心化与均值两项。
+    loss = loss+sum((dm-mu).^2,2)/c.mag_sigma^2;
+    if mode>=12
+        bias = 0;
+        if mode==13, bias = c.opt.bias_model; end
+        loss = loss+n*mu.^2/(c.mag_sigma^2+n*bias^2);
+    end
+    if mode==14
+        % 已开启非空场中未匹配的额外预测星，按各星漏检概率软惩罚。
+        for q = 1:size(pairs,1)
+            s = cache{q};
+            v = s.pixel_valid & ismember(s.field_id,c.initial_fields) & ...
+                ~ismember(s.catalog_id,pairs(q,:));
+            if any(v)
+                p = detection(s,v,c.projection,c.response);
+                loss(q) = loss(q)-2*sum(log(max(1-p,eps)));
+            end
+        end
     end
 end
 w = exp(max(-600,-0.5*(loss-min(loss))));
 w = w/sum(w);
+end
+
+function p = detection(s,v,args,response)
+j = s.field_id(v);
+rho = hypot(s.x_mm(v)-args{5}(j),s.y_mm(v)-args{6}(j))/args{7};
+edge = 1-(1-response(4))*max(0,(rho-response(3))/(1-response(3))).^2;
+p = edge./(1+exp((s.magnitude(v)-response(1))/response(2)));
 end
 
 function [id,g] = choose_detection(ids,w,P,plan,c)
@@ -623,68 +664,18 @@ id = top(best);
 g = 1-(cost(best)-1)/(h-1+c.miss_cost);
 end
 
-function [id,g] = new_decision(mode,ids,w,P,cache,c)
-ids = ids(:);
-w = w(:)/sum(w);
-F = P(:,ids);
-hit = F'*w;
-switch mode
-    case 7
-        h = sort(hit,'descend');
-        if numel(h)==1 || (h(1)-h(2))/(h(1)+eps)>c.opt.high
-            [g,k] = max(hit); id = ids(k); return;
-        end
-        if (h(1)-h(2))/(h(1)+eps)>c.opt.low
-            c.horizon = 2; c.top_k = 5;
-        end
-        [id,g] = choose_detection(ids,w,P,true,c);
-        return;
-    case 8
-        score = hit;
-        if numel(ids)>1
-            extra = (1-F)'*(w.*F);
-            extra(1:numel(ids)+1:end) = -inf;
-            score = hit+c.opt.lambda*max(extra,[],2);
-        end
-    case 9
-        % 多星时以两个姿态间最接近的一对预测星衡量混淆，避免重复计权。
-        score = hit;
-        for k = find(hit>0)'
-            q = find(F(:,k)>0);
-            if numel(q)<2, continue; end
-            xy = cell(numel(q),1);
-            for j = 1:numel(q)
-                s = cache{q(j)};
-                v = s.pixel_valid & s.field_id==ids(k);
-                xy{j} = [s.pixel_x(v) s.pixel_y(v)];
-            end
-            owner = repelem((1:numel(q))',cellfun(@(x) size(x,1),xy));
-            X = vertcat(xy{:});
-            [a,b] = ndgrid(owner,owner);
-            dist = pdist2(X,X);
-            d = accumarray([a(:) b(:)],dist(:),[numel(q) numel(q)],@min);
-            S = exp(-0.5*(d/(c.opt.scale*c.sigma)).^2);
-            S(1:numel(q)+1:end) = 0;
-            v = w(q).*F(q,k);
-            confusion = min(1,(S*v)./max(eps,1-w(q)));
-            score(k) = hit(k)-(1-c.opt.alpha)*(v'*confusion);
-        end
+function L = pending_set(R,pairs,rays,empty,c,mode)
+[w,loss] = weight_model(pairs,rays,c,mode,{});
+L.mode = mode;
+[~,L.anchor] = sort(c.initial_fields);
+if mode==15
+    % 两级法先处理门内全部星对，不能证明最优时一次补齐门外星对。
+    pass = loss<=c.opt.threshold;
+    order = [find(pass);find(~pass)];
+    L.split = nnz(pass);
+else
+    [~,order] = sort(w,'descend');
 end
-[g,k] = max(score);
-id = ids(k);
-end
-
-function b = information_weight(loss)
-% 离散似然相对于等权的KL散度。平坦的残差分布不提供排序信息。
-p = exp(-0.5*(loss-min(loss)));
-p = p/sum(p);
-p = p(p>0);
-b = max(0,sum(p.*log(numel(loss)*p)));
-end
-
-function L = pending_set(R,pairs,rays,empty,c)
-[w,loss] = candidate_weights(pairs,rays,c,true);
-[~,order] = sort(w,'descend');
 L.R = R; L.B = pairs; L.weights = w; L.order = order;
 L.empty = empty; L.done = 0; L.used = 0; L.active = zeros(0,1);
 % 极端权重若触及new2的指数截断，完整筛选后按原方法计算权重。
@@ -724,44 +715,56 @@ while L.done<N
                 return;
             end
         end
-        ix = tail(1:min(c.opt.batch,numel(tail)));
+        if L.mode==15
+            if L.done==0 && L.split>0, ix = tail(1:L.split); else, ix = tail; end
+        else
+            ix = tail(1:min(c.opt.batch,numel(tail)));
+        end
         L.done = L.done+numel(ix);
     end
     if isempty(ix), continue; end
-    [prob,maps] = project_set(L.R(:,:,ix),c.projection,c.response);
+    if L.mode==11
+        T = L.R(:,:,ix);
+    else
+        i = L.anchor(1); j = L.anchor(2);
+        T = triad_candidate_attitudes_two_star(c.V(L.B(ix,i),:),c.V(L.B(ix,j),:),rays(i,:),rays(j,:));
+    end
+    [prob,maps] = project_set(T,c.projection,c.response);
     L.used = L.used+numel(ix);
     keep = cellfun(@(s) ~any(s.valid_field_star_count(L.empty)>0),maps);
     ix = ix(keep);
     if isempty(ix), continue; end
     L.active = [L.active(:);ix(:)];
-    R = cat(3,R,L.R(:,:,ix)); B = [B;L.B(ix,:)];
+    R = cat(3,R,T(:,:,keep)); B = [B;L.B(ix,:)];
     P = [P;prob(keep,:)]; cache = [cache;maps(keep)];
     w = [w(:);L.weights(ix)];
 end
 % 恢复基准法的候选顺序，避免平局时由批次顺序改变结果。
 [~,ix] = sort(L.active);
 R = R(:,:,ix); B = B(ix,:); P = P(ix,:); cache = cache(ix); w = w(ix);
-if L.force && numel(w)>1, w = candidate_weights(B,rays,c,true); end
+if L.force && numel(w)>1, w = weight_model(B,rays(1:2,:),c,L.mode,{}); end
 end
 
+
 function test_new3()
-c.opt = struct('low',.1,'high',.3,'lambda',.5,'alpha',.7,'scale',sqrt(2),'batch',2);
-c.sigma = 1; c.top_k = 8; c.horizon = 3; c.miss_cost = 1;
-P = [1 1 0;1 1 0;0 0 1];
-w = [.4;.3;.3];
-assert(new_decision(7,1:3,w,P,{},c)==1);
-[id,g] = new_decision(8,1:3,w,P,{},c);
-assert(id==1 && abs(g-.85)<1e-10);
-assert(new_decision(8,3,w,P,{},c)==3);
-assert(new_decision(7,1:2,w,P,{},c)==1);
-assert(information_weight([0;0])==0 && information_weight([0;10])>0);
-for i = 1:2
-    maps{i} = struct('field_id',[1;2],'pixel_valid',true(2,1), ...
-        'pixel_x',[1;20*i],'pixel_y',[2;2]);
-end
-assert(new_decision(9,1:2,[1;1],ones(2),maps,c)==2);
+c.opt = struct('bias_model',.5,'threshold',11.345,'batch',2);
+c.tol = .003; c.mag_sigma = .5;
+c.V = [eye(3);eye(3)]; c.mag = [1;2;3;3;4;3];
+c.initial_fields = [1;2]; c.initial_mag = [1;2];
+B = [1 2;4 5]; rays = c.V(1:2,:);
+wd = weight_model(B,rays,c,5,{});
+wa = weight_model(B,rays,c,12,{});
+wb = weight_model(B,rays,c,13,{});
+assert(abs(wd(1)-.5)<1e-12 && wa(1)>wb(1) && wb(1)>wd(1));
+L = pending_set([],B,rays,[],c,15);
+assert(L.split==1 && numel(L.order)==2);
+s = struct('field_id',1,'pixel_valid',true,'catalog_id',3,'magnitude',4,'x_mm',0,'y_mm',0);
+c.projection = {[],[],[],[],0,0,1}; c.response = [4 .35 .8 .5];
+t = s; t.field_id = 3;
+[~,loss] = weight_model(B,rays,c,14,{s;t});
+assert(abs(loss(1)-2*log(2))<1e-10 && abs(loss(2)-32)<1e-10);
 % 未投影的0.1权重不能逆转0.5的领先优势。
-L.order = (1:3)'; L.done = 2; L.weights = [.7;.2;.1]; L.force = false;
+L.mode = 11; L.order = (1:3)'; L.done = 2; L.weights = [.7;.2;.1]; L.force = false;
 L = extend_set(L,[],[],eye(2),{},L.weights(1:2),1:2,[],c,false);
 assert(L.done==2);
 c.V = eye(3); c.gate = 1e-6; c.projection = {[],[],KDTreeSearcher(c.V)};
@@ -772,17 +775,19 @@ a = struct('correct',true,'additional',1,'third_step',1,'compute_s',.01, ...
     'policy_s',.002,'open_count',3,'history',[3 0 1 1 NaN 0], ...
     'open_order',1:3,'catalog_ids',1:3,'projected',2,'first_projected',1);
 r = struct('n_raw',4,'initial_stars',2,'init_ms',[1 2 3 4]);
-for key = {'gain','joint','angular','uniform','position','binary','adaptive',...
-        'coverage','distinct','progressive','magadapt','serial'}
+r.rank = [1 1 1 1 1]; r.true_in_initial = true;
+r.pass_n = 2; r.true_pass = 1;
+keys = strategies();
+for key = keys
     r.(key{1}) = a;
 end
 r.serial.additional = 2; r.serial.open_count = 4;
-rows = [r;r]; rows(2).adaptive.correct = false;
+rows = [r;r]; rows(2).absolute.correct = false;
+rows(2).serial.third_step = NaN;
 D = compare_methods(rows,struct('field_ms',[10 20]));
 assert(D.common_n==1 && D.mismatch_n==0 && D.projection_saved_pct==50 && ...
-    D.saved_pct(1)==50 && abs(D.total_ms(end,2)-50)<1e-10);
+    D.saved_pct(1)==50 && abs(D.total_ms(end,2)-50)<1e-10 && D.three_pct(end)==50);
 end
-
 function test_new2()
 c.tol = 0.003;
 c.mag_sigma = 0.5;
@@ -790,12 +795,12 @@ c.V = [1 0 0;cosd(1) sind(1) 0;cosd(1.002) sind(1.002) 0];
 c.mag = [1;3;3];
 c.initial_mag = [2;4];
 pairs = [1 2;2 1;1 3];
-w = candidate_weights(pairs,c.V(1:2,:),c,false);
+w = weight_model(pairs,c.V(1:2,:),c,4,{});
 assert(abs(w(1)-w(2))<1e-10 && abs(w(3)/w(1)-exp(-2))<1e-6,'角距似然自检失败。');
-v = candidate_weights(pairs,c.V(1:2,:),c,true);
+v = weight_model(pairs,c.V(1:2,:),c,5,{});
 assert(v(1)>v(2) && abs(sum(v)-1)<1e-12,'联合权重自检失败。');
 c.initial_mag = c.initial_mag+5;
-assert(norm(v-candidate_weights(pairs,c.V(1:2,:),c,true))<1e-12,'星等偏置自检失败。');
+assert(norm(v-weight_model(pairs,c.V(1:2,:),c,5,{}))<1e-12,'星等偏置自检失败。');
 c.horizon = 3; c.top_k = 4; c.miss_cost = 1;
 P = [0 0 0 1;0 1 0 0;1 0 1 0;1 0 1 0;0 0 1 0;1 1 0 1;1 0 1 1;1 1 0 1];
 w = ones(8,1);
@@ -806,113 +811,9 @@ assert(choose_detection([4 2],w,P,true,c)==4 && choose_detection(2,w,P,true,c)==
     '剩余视场不足三步时的自检失败。');
 end
 
-function model = position_model(cache,remaining,gate)
-% 每次重投影后只建立一次同场相容关系。空场筛选后按保留行取子集。
-% 多星视场采用保守规则，只要两候选有一对星的位置相容，就不预先计入排除收益。
-% 实际观测仍按 match_and_fit 中的全部星点进行一对一匹配。
-n = numel(cache);
-model = cell(49,1);
-blocks = cell(n,1);
-for q = 1:n
-    s = cache{q};
-    v = s.pixel_valid(:);
-    blocks{q} = [reshape(s.field_id(v),[],1) reshape(s.pixel_x(v),[],1) ...
-        reshape(s.pixel_y(v),[],1) repmat(q,nnz(v),1)];
-end
-stars = vertcat(blocks{:});
-for j = remaining(:)'
-    t = stars(stars(:,1)==j,:);
-    if isempty(t), continue; end
-    xy = t(:,2:3);
-    % 仅在该场预测有星的候选间计算距离。近邻关系不需要传递闭包。
-    [a,b] = find(pdist2(xy,xy)<=gate);
-    model{j} = spones(sparse(t(a,4),t(b,4),ones(numel(a),1),n,n));
-end
-end
-
-function [id,g,scores] = position_gain(ids,w,P,model,active)
-% e 为真空场候选的权重和；C 为同场预测位置相容矩阵，空场行列为零。
-% G = e(1-e) + sum_q w_q P_qj (1 - sum_r C_qr w_r)。
-% 第一项为空场收益，第二项为可靠检出后的排除收益，漏检本身不计收益。
-% 理想检出且相容关系能划分互斥组时，退化为 1-sum_k mass_k^2。
-% P 仅用于评分。沿用原仿真的严格空场筛选，回放不额外随机制造漏检。
-ids = ids(:);
-w = w(:)/sum(w);
-scores = zeros(numel(ids),1);
-hit = P(:,ids)'*w;
-for k = 1:numel(ids)
-    j = ids(k);
-    if isempty(model{j}), continue; end
-    C = model{j}(active,active);
-    visible = full(diag(C))>0;
-    if ~any(visible), continue; end
-    e = sum(w(~visible));
-    compatible_mass = min(1,C*w);
-    scores(k) = e*(1-e) + sum(w.*P(:,j).*(1-compatible_mass));
-end
-% 浮点舍入导致的微小差异按平局处理，优先检出概率高的视场，再按编号。
-best = find(scores>=max(scores)-1e-12);
-best = best(hit(best)>=max(hit(best))-1e-12);
-[id,ix] = min(ids(best));
-g = scores(best(ix));
-end
-
-function test_position_gain()
-% 4 个等权候选。视场1全部同位置，2全部可分，3两个空场，4全部空场。
-maps = cell(4,1);
-for q = 1:4
-    s.field_id = [1;2];
-    s.pixel_x = [12;20*q];
-    if q<=2
-        s.field_id(end+1) = 3;
-        s.pixel_x(end+1) = 8;
-    end
-    s.pixel_y = ones(size(s.field_id));
-    s.pixel_valid = true(size(s.field_id));
-    maps{q} = s;
-end
-P = [ones(4,2) [1;1;0;0] zeros(4,1)];
-ids = (1:4)';
-M = position_model(maps,ids,2.5);
-[id,~,v] = position_gain(ids,ones(4,1),P,M,ids);
-assert(id==2 && max(abs(v-[0;.75;.5;0]))<1e-12,'位置增益自检失败。');
-base = rank_fields(ones(4,1)/4,P,ids);
-assert(base.FieldID(1)==3,'二元增益自检失败。');
-[~,g] = position_gain(2,[1;3],P([2 4],:),M,[2;4]);
-assert(abs(g-.375)<1e-12,'候选重编号或非均匀权重自检失败。');
-P(:,2) = .2;
-[id,~,v] = position_gain(ids,ones(4,1),P,M,ids);
-assert(id==3 && abs(v(2)-.15)<1e-12,'探测率自检失败。');
-maps{1}.field_id(end+1) = 2;
-maps{1}.pixel_x(end+1) = 41;
-maps{1}.pixel_y(end+1) = 1;
-maps{1}.pixel_valid(end+1) = true;
-M = position_model(maps,ids,2.5);
-P(:,2) = 1;
-[~,g] = position_gain(2,ones(4,1),P,M,ids);
-assert(abs(g-.625)<1e-12,'多星相容性自检失败。');
-% 连续空场回放：初始有三个候选，47号排除第二个，48号排除第三个。
-c.stop = 4; c.position_gate_px = 2.5;
-maps = cell(3,1);
-P = zeros(3,49); P(2,47) = 1; P(3,48) = 1;
-for q = 1:3
-    t.field_id = find(P(q,:)') ;
-    t.pixel_x = 30*ones(size(t.field_id));
-    t.pixel_y = t.pixel_x;
-    t.pixel_valid = true(size(t.field_id));
-    t.valid_field_star_count = P(q,:)';
-    maps{q} = t;
-end
-out = scan(2,46,[1;2],[1 0 0;46 0 0],zeros(2,3),repmat(eye(3),1,1,3), ...
-    [1 2;3 4;5 6],P,maps,c);
-assert(isequal(out.history(:,1),[47;48]) && isequal(out.catalog_ids,[1 2]), ...
-    '连续空场回放自检失败。');
-
-end
 
 function D = compare_methods(rows,opt)
-D.keys = {'gain','joint','angular','uniform','position','binary','adaptive','coverage','distinct','progressive','magadapt','serial'};
-D.methods = {'多步预测','联合加权','角距加权','等权检出','位置增益','二元增益','自适应多步','联合覆盖','加权位置区分','渐进重投影','自适应星等','顺序扫描'};
+[D.keys,D.methods] = strategies();
 n = numel(rows); m = numel(D.keys);
 D.correct = false(n,m);
 D.additional = zeros(n,m);
@@ -941,7 +842,7 @@ D.mean_additional = nan(1,m);
 D.mean_open = nan(1,m);
 D.mean_third = nan(1,m);
 D.win_tie_loss_pct = nan(m-1,3);
-D.saved_vs_binary = D.additional(:,6)-D.additional(:,1);
+
 D.saved_vs_serial = D.additional(:,end)-D.additional(:,1);
 D.mean_compute_ms = 1000*mean(D.compute_s,1);
 D.mean_policy_ms = 1000*mean(D.policy_s,1);
@@ -984,6 +885,46 @@ D.vs_joint_pct = 100*[mean(delta>0,1)' mean(delta==0,1)' mean(delta<0,1)'];
 D.field_ms = opt.field_ms;
 % 串行估时从双星观测就绪开始，采集项只计追加视场，不包含共享的前期采集。
 D.total_ms = mean(1000*D.compute_s(D.common,:),1)' + D.mean_additional'*D.field_ms;
+% 所有方法均从两星开始且实际追加扫描。未获得第三星的NaN按未命中处理。
+two = [rows.initial_stars]'==2;
+D.two_n = nnz(two);
+present = two & [rows.true_in_initial]';
+D.missing_n = nnz(two & ~present);
+D.rank_names = D.methods([3 2 5 6 7]);
+D.rank = vertcat(rows.rank);
+D.mean_rank = mean(D.rank(present,:),1);
+D.top1 = 100*mean(D.rank(present,:)==1,1);
+D.search_mask = two & all(D.additional>0,2);
+D.search_n = nnz(D.search_mask);
+D.cdf = nan(49,m);
+for k = 1:49
+    D.cdf(k,:) = 100*mean(D.third_step(D.search_mask,:)<=k,1);
+end
+D.first_pct = D.cdf(1,:);
+D.three_pct = D.cdf(3,:);
+D.pass_pct = 100*mean([rows.true_pass],'omitnan');
+valid = isfinite([rows.pass_n]);
+D.kept_pct = NaN;
+if any(valid)
+    D.kept_pct = 100*sum([rows(valid).pass_n])/sum([rows(valid).n_raw]);
+end
+% 同一姿态配对差，正值代表少开。各档独立给出均值的近似95%区间。
+D.delta_mean = mean(delta,1);
+D.delta_half = nan(1,m);
+if D.common_n>1
+    D.delta_half = 1.96*std(delta,0,1)/sqrt(D.common_n);
+end
+A = [rows.absolute];
+for j = 1:2
+    if j==1, B = [rows.prescreen]; else, B = [rows.combined]; end
+    D.abs_diff(j) = nnz(arrayfun(@(a,b) ~isequal(a.open_order,b.open_order) || ...
+        ~isequal(a.catalog_ids,b.catalog_ids),A,B));
+    D.abs_time_pct(j) = 100*(1-sum([B.compute_s])/max(eps,sum([A.compute_s])));
+    D.abs_project_pct(j) = NaN;
+    if sum(D.raw)>0
+        D.abs_project_pct(j) = 100*(1-sum([B.projected])/sum(D.raw));
+    end
+end
 end
 
 function a = evaluate(a,truth,R0,true_ids,common)
@@ -1169,10 +1110,6 @@ assert(isequal(size(field_center_x_mm),[49 1]) && ...
     isequal(size(field_center_y_mm),[49 1]) && ...
     isscalar(field_radius_mm) && isfinite(field_radius_mm) && field_radius_mm>0, ...
     '投影参数错误：需要49个视场的中心坐标和一个正的视场半径。');
-mag50 = response(1);
-mag_scale = response(2);
-edge_start = response(3);
-edge_floor = response(4);
 cache = cell(N,1);
 % p_hit(q,j) = 1 - prod_i(1-P_qij)，假设各星独立检出，不计假星。
 p_hit = zeros(N,field_count);
@@ -1182,10 +1119,7 @@ for q = 1:N
     valid = stars.pixel_valid;
     j = stars.field_id(valid);
     if isempty(j), continue; end
-    rho = hypot(stars.x_mm(valid)-field_center_x_mm(j), ...
-                stars.y_mm(valid)-field_center_y_mm(j))/field_radius_mm;
-    edge = 1-(1-edge_floor)*max(0,(rho-edge_start)/(1-edge_start)).^2;
-    p = edge./(1+exp((stars.magnitude(valid)-mag50)/mag_scale));
+    p = detection(stars,valid,projection_args,response);
     p_hit(q,:) = 1-accumarray(j,1-p,[field_count,1],@prod,1)';
 end
 
@@ -1265,26 +1199,6 @@ for field_id_now = valid_field_ids(:)'
     y_mm(star_indices) = front_focal_length_mm* ...
         ray_vectors(2,:)'./ray_vectors(3,:)';
 end
-end
-
-function t = rank_fields(w,P,ids)
-% G_j = H_b(sum_q w_q P_qj) - sum_q w_q H_b(P_qj)，单位 bit。
-% 平局优先检出概率高者，再按编号升序。零概率项按 0 log 0 = 0 处理。
-if isempty(ids)
-    t = table();
-    return;
-end
-A = P(:,ids);
-p = min(1,max(0,w'*A));
-g = binary_entropy(p)-w'*binary_entropy(A);
-g(abs(g)<1e-12) = 0;
-t = table(ids(:),g(:),p(:),1-p(:), ...
-    'VariableNames',{'FieldID','Gain_bit','P_hit','P_empty'});
-t = sortrows(t,[-2 -3 1]);
-end
-
-function h = binary_entropy(p)
-h = -p.*log2(max(realmin,p))-(1-p).*log2(max(realmin,1-p));
 end
 
 function R = attitude_to_rotation_h4(attitude_rad)
@@ -1543,4 +1457,5 @@ for field_id_now = unique_field_id
     end
 end
 end
+
 
