@@ -42,7 +42,7 @@ cfg.miss_cost = 1; % 末步仍未检出的附加代价，单位为一次开启
 assert(isfinite(cfg.mag_sigma) && cfg.mag_sigma>0 && ismember(cfg.horizon,1:3) && ...
     cfg.top_k>=cfg.horizon && cfg.top_k<=49 && cfg.top_k==fix(cfg.top_k) && ...
     isfinite(cfg.miss_cost) && cfg.miss_cost>=0,'请检查星等和多步预测参数。');
-progress_step = 50;  % 每档每完成50组刷新一次进度，逐组结果保存在MAT文件中
+% 每组显示当前编号与处理阶段，只刷新同一行。
 stop_count = 4;
 response = [4.0 0.35 0.80 0.50]; % H星等50%检出点、宽度、边缘起点、边界系数
 result_stem = sprintf('Simulation_for_all_results_new3_%gmag',noise_mag);
@@ -163,26 +163,21 @@ for group_id = 1:3
     cfg.mag_stream = RandStream('mt19937ar','Seed',cfg.mag_seed);
     cfg.bias_stream = RandStream('mt19937ar','Seed',seed+2);
     stream = RandStream('mt19937ar','Seed',seed);
-    done = (group_id-1)*sample_count;
-    msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',0,sample_count,done,total_trials,100*done/total_trials);
-    fprintf('噪声 %.1f px  本档 / 总进度  %s',sigma,msg);
-    progress_len = length(msg);
+    fprintf('噪声 %.1f px，检查历史结果...\n',sigma);
+    show_stage('reset');
     old = {};
     old = read_history(source_files,root_dir,group_names{group_id},cfg,seed,star_data_parameters);
     rows = cell(sample_count,1);
     for k = 1:sample_count
+        cfg.progress = sprintf('%.1f px  %d/%d  总进度 %d/%d',sigma,k,sample_count, ...
+            (group_id-1)*sample_count+k,total_trials);
+        show_stage([cfg.progress '  成像与历史校验']);
         r = run_case(data.noisy_star_data{k},double(data.attitude_all_deg(k,:)),cfg,pair_index,stream,old,k);
         r.index = k;
         rows{k} = r;
-        if mod(k,progress_step)==0 || k==sample_count
-            done = (group_id-1)*sample_count+k;
-            msg = sprintf('%d/%d  |  %d/%d  (%5.1f%%)',k,sample_count,done,total_trials,100*done/total_trials);
-            fprintf('%s%s',repmat(char(8),1,progress_len),msg);
-            progress_len = length(msg);
-            if k==sample_count, fprintf('\n'); end
-            drawnow limitrate;
-        end
     end
+    show_stage([cfg.progress '  完成，正在汇总']);
+    fprintf('\n');
     G = struct();
     G.opt = cfg.opt;
     G.bias_seed = seed+2;
@@ -247,6 +242,15 @@ for j = 1:numel(groups)
 end
 fprintf('\n%d 次测试，多步法计算合计（含历史值） %.3f s，保存前总耗时 %.3f s，含保存 %.3f s。\n结果文件 %s\n', ...
     batch_summary.n_trials,batch_summary.gain_compute_s,batch_summary.wall_before_save_s,wall_with_save_s,out_file);
+
+function show_stage(msg)
+persistent width
+if strcmp(msg,'reset'), width = 0; return; end
+if isempty(width), width = 0; end
+fprintf('%s%s',repmat(char(8),1,width),msg);
+width = length(msg);
+drawnow limitrate;
+end
 
 function report_group(G)
 D = G.paired;
@@ -371,7 +375,7 @@ r.initial_stars = size(initial,1);
 rays = pixel_to_camera_vector_h4(initial(:,2),initial(:,3),initial(:,1), ...
     true(size(initial,1),1),c.ray{:});
 prefix_s = toc(clock0);
-[keys,~,modes] = strategies();
+[keys,method_names,modes] = strategies();
 out = cell(1,numel(keys)); source = zeros(1,numel(keys)+1);
 prior = []; blind = [];
 for h = 1:numel(old)
@@ -403,6 +407,7 @@ r.source = source;
 r.observed_xy = obs(:,1:3);
 base = modes<17;
 if isempty(prior) || any(cellfun(@isempty,out(base)))
+    show_stage([c.progress '  基准候选重投影']);
     t = tic;
     [R,pairs,P,cache,r.n_raw,r.n_after_empty,r.init_ms] = initialize(initial(:,1),rays,r.empty_fields,c,db);
     r.n_initial = size(pairs,1);
@@ -417,6 +422,7 @@ raw_pairs = zeros(0,2);
 for j = 1:numel(keys)
     if ~isempty(out{j}), continue; end
     mode = modes(j);
+    show_stage([c.progress '  ' method_names{j}]);
     if mode>=17
         % 两种加速方法独立计时，不能借用旧的完整投影。
         projection_timer(-1);
@@ -462,6 +468,7 @@ for j = 1:numel(keys)
 end
 % 真值只在全部决策结束后使用，诊断时间不计入任何策略。
 if isempty(blind)
+    show_stage(sprintf('%s  独立串行匹配（初始%d星）',c.progress,numel(start_rows)));
     blind = serial_triangles(obs,start_rows,last,rays,c,db);
 end
 true_ids = double(s.catalog_index(seen));
@@ -469,7 +476,8 @@ R0 = attitude_to_rotation_h4(deg2rad(truth));
 if source(end)==0
     blind = evaluate(blind,truth,R0,true_ids,prefix_s);
 end
-r.blind = blind;
+if ~isfield(blind,'count_is_lower_bound'), blind.count_is_lower_bound = false; end
+r.blind = orderfields(blind);
 for j = 1:numel(keys)
     if source(j)>0
         r.(keys{j}) = out{j};
@@ -1013,6 +1021,8 @@ while id<49 && size(B,1)~=1 && numel(rows)<c.stop
     if numel(rows)>=3, [B,R] = triangle_fit(rays,c,db); end
 end
 a.policy_s = toc(t);
+% 至少两个完整解即可判定多解，保留两个见证解，计数为下界。
+a.count_is_lower_bound = size(B,1)>=2;
 a.rows = rows; a.catalog_ids = B; a.R = R; a.n_candidates = size(B,1);
 a.open_order = 1:id; a.open_count = id; a.additional = id-last;
 a.n_stars = numel(rows); a.field_hits = history;
@@ -1070,37 +1080,67 @@ for lo = first(seed):block:last(seed)
         alive(active) = ~cellfun(@isempty,pieces);
         if ~any(alive), break; end
     end
-    % 深度优先逐星验证，未完成的部分匹配仅占一条路径。
+    % 先约束最远星对，避免在同一小角距星群内先枚举所有排列。
     for t = find(alive)'
         path0 = zeros(1,m); path0(1) = anchors(t);
-        extend_triangle(1,path0,pools(t,:));
+        extend_triangle(path0,pools(t,:),cols);
+        if size(B,1)>=2, break; end
     end
+    if size(B,1)>=2, break; end
 end
 [~,inv] = sort(order);
 B = B(:,inv);
 
-    function extend_triangle(depth,ids,choices)
-        slot = cols(depth);
-        candidates = choices{slot}(:);
-        for previous = cols(1:depth-1)
-            star = ids(previous);
-            residual = abs(sqrt(sum((V(candidates,:)-V(star,:)).^2,2))-D(previous,slot));
-            candidates = candidates(candidates~=star & residual<=tol);
-            if isempty(candidates), return; end
-        end
-        for candidate = candidates'
-            ids(slot) = candidate;
-            if depth<numel(cols)
-                extend_triangle(depth+1,ids,choices);
-            else
-                v = V(ids,:);
-                [U,~,W] = svd(rays'*v);
-                T = U*diag([1 1 sign(det(U*W'))])*W';
-                if max(sum((rays-v*T').^2,2))<=c.gate^2
-                    B(end+1,:) = ids;
-                    R(:,:,size(B,1)) = T;
-                end
+    function extend_triangle(ids,choices,remaining)
+        % 串行基线只判唯一性。两个通过全部残差检查的不同匹配足以证明不唯一。
+        % 后续有新星时从全部观测重新查询，不以上一轮的两个例子作为候选集。
+        if isempty(remaining)
+            v = V(ids,:);
+            [U,~,W] = svd(rays'*v);
+            T = U*diag([1 1 sign(det(U*W'))])*W';
+            if max(sum((rays-v*T').^2,2))<=c.gate^2
+                B(end+1,:) = ids;
+                R(:,:,size(B,1)) = T;
             end
+            return;
+        end
+        if ids(2)==0
+            slot = 2;
+        elseif ids(seed)==0
+            slot = seed;
+        else
+            [~,pick] = min(cellfun(@numel,choices(remaining)));
+            slot = remaining(pick);
+        end
+        rest = remaining(remaining~=slot);
+        candidates = choices{slot}(:);
+        % 完全相同方向的星若本分支无解，交换编号也无解。
+        % 种子分块尚未固定时禁止此剪枝，避免跨块遗漏。
+        if numel(candidates)>1 && (ids(seed)~=0 || slot==seed)
+            [~,~,classes] = unique(V(candidates,:),'rows');
+        else
+            classes = (1:numel(candidates))';
+        end
+        impossible = false(numel(candidates),1);
+        for ii = 1:numel(candidates)
+            if impossible(classes(ii)), continue; end
+            candidate = candidates(ii);
+            before = size(B,1);
+            next = choices;
+            possible = true;
+            for h2 = rest
+                pool = choices{h2}(:);
+                dists = sqrt(sum((V(pool,:)-V(candidate,:)).^2,2));
+                pool = pool(pool~=candidate & abs(dists-D(h2,slot))<=tol);
+                if isempty(pool), possible = false; break; end
+                next{h2} = pool;
+            end
+            if possible
+                ids(slot) = candidate;
+                extend_triangle(ids,next,rest);
+                if size(B,1)>=2, return; end
+            end
+            if size(B,1)==before, impossible(classes(ii)) = true; end
         end
     end
 end
@@ -1178,6 +1218,14 @@ target = [4 2 1 5];
 assert(ismember(target,B,'rows') && size(R,3)==size(B,1),'四星匹配顺序自检失败。');
 [B,R] = triangle_fit(eye(3),c,db);
 assert(isequal(size(B),[0 3]) && isempty(R),'无可行星对自检失败。');
+% 38个同方向星号、五次近重合观测和一个跨场星，不能展开38P5个排列。
+c.V = normalize_rows_one_test_1210([repmat([0 0 1],38,1);.02 .01 1]);
+db = build_index(c.V,KDTreeSearcher(c.V),6);
+obs = c.V([1:5 39],:);
+[B,~] = triangle_fit(obs,c,db);
+assert(size(unique(B,'rows'),1)==2 && all(B(:,6)==39),'密集星组多解判定失败。');
+[err,~,ids] = fit_pool(obs([6 1:5],:),39,(1:38)',c.V,c.gate);
+assert(isfinite(err) && isequal(ids,[39 1:5]),'同方向星号的一对一匹配失败。');
 end
 function test_new3()
 c.opt = struct('bias_model',.5,'threshold',11.345,'batch',2);
@@ -1495,41 +1543,66 @@ out = zeros(n,m);
 for q = 1:n
     s = cache{q};
     pool = s.catalog_id(s.pixel_valid & s.field_id==id);
-    options = pairs(q,:);
-    for k = size(pairs,2)+1:m
-        expanded = zeros(0,k);
-        for a = 1:size(options,1)
-            base = options(a,:);
-            candidates = setdiff(pool,base);
-            for b = 1:numel(candidates)
-                c = candidates(b);
-                % 任意两星的弦长差不能超过两个方向残差上界之和。
-                d1 = sqrt(sum((V(base,:)-V(c,:)).^2,2));
-                d2 = sqrt(sum((rays(1:k-1,:)-rays(k,:)).^2,2));
-                if all(abs(d1-d2)<=2*gate)
-                    expanded(end+1,:) = [base c];
-                end
-            end
-        end
-        options = expanded;
-        if isempty(options), break; end
-    end
-    best = inf;
-    for a = 1:size(options,1)
-        v = V(options(a,:),:);
-        [U,~,W] = svd(rays'*v);
-        R = U*diag([1 1 sign(det(U*W'))])*W';
-        e2 = sum((rays-v*R').^2,2);
-        if max(e2)<=gate^2 && sum(e2)<best
-            best = sum(e2);
-            Rout(:,:,q) = R;
-            out(q,:) = options(a,:);
-            keep(q) = true;
-        end
+    if numel(pool)<m-size(pairs,2), continue; end
+    [best,fit,ids] = fit_pool(rays,pairs(q,:),pool,V,gate);
+    if isfinite(best)
+        Rout(:,:,q) = fit; out(q,:) = ids; keep(q) = true;
     end
 end
 Rout = Rout(:,:,keep);
 out = out(keep,:);
+end
+
+function [best,fit,result] = fit_pool(rays,base,pool,V,gate)
+% 避免逐层分配所有排列。按原星号升序搜索，保留残差最小的可行匹配。
+m = size(rays,1); first = numel(base)+1;
+best = inf; fit = []; result = [];
+pool = setdiff(pool(:),base(:));
+if numel(pool)<m-first+1, return; end
+domains = cell(1,m);
+for j = first:m
+    options = pool;
+    for h = 1:first-1
+        d = norm(rays(h,:)-rays(j,:));
+        delta = sqrt(sum((V(options,:)-V(base(h),:)).^2,2));
+        options = options(abs(delta-d)<=2*gate);
+        if isempty(options), return; end
+    end
+    domains{j} = options;
+end
+visit(first,[base zeros(1,m-first+1)],domains);
+    function visit(slot,path,choices)
+        if slot>m
+            v = V(path,:);
+            [U,~,W] = svd(rays'*v);
+            T = U*diag([1 1 sign(det(U*W'))])*W';
+            e2 = sum((rays-v*T').^2,2);
+            if max(e2)<=gate^2 && sum(e2)<best
+                best = sum(e2); fit = T; result = path;
+            end
+            return;
+        end
+        ids = choices{slot}(:);
+        if numel(ids)>1
+            % 相同方向可互换，保留原遍历中第一个编号，其他编号仍可匹配后续星。
+            [~,representatives] = unique(V(ids,:),'rows','stable');
+            ids = ids(representatives);
+        end
+        for star = ids(:)'
+            valid = true; next = choices;
+            for u = slot+1:m
+                p = choices{u};
+                dist = sqrt(sum((V(p,:)-V(star,:)).^2,2));
+                p = p(p~=star & abs(dist-norm(rays(slot,:)-rays(u,:)))<=2*gate);
+                if isempty(p), valid = false; break; end
+                next{u} = p;
+            end
+            if valid
+                path(slot) = star;
+                visit(slot+1,path,next);
+            end
+        end
+    end
 end
 
 function [p_hit,cache] = project_set(R_set,projection_args,response)
