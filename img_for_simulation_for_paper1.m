@@ -1,0 +1,234 @@
+%% img_for_simulation_for_paper1
+% 直接运行。只读取 Simulation_for_all_new3 的 fast 结果，不改写数据或保存图片。
+% blind 是独立串行，serial 是使用双星候选的顺序扫描，两者不可替换。
+% joint 使用角距与星等差联合加权。batch 是原批量完整观测，使用角距、
+% 绝对星等及未检出约束评价候选，再按加权检出概率选场。
+noise_mag = 0.5;
+field_ms = [10 20 50 100];
+show_cases = true;  % 显示按原姿态编号排列的逐组结果
+root_dir = fileparts(mfilename('fullpath'));
+result_name = sprintf('Simulation_for_all_results_new3_%gmag_fast.mat',noise_mag);
+result_file = locate_result(root_dir,result_name);
+assert(~isempty(result_file),'未找到 %s，请检查 noise_mag 或运行 Simulation_for_all_new3。',result_name);
+fprintf('读取 %s\n',result_file);
+keys = {'blind','angular','joint','batch'};
+methods = {'独立串行','角距加权','联合加权','全观测加权选通'};
+names = {'result_05px','result_10px','result_15px'};
+sigmas = [0.5 1 1.5];
+labels = {'0.5 px','1.0 px','1.5 px'};
+colors = [0 .38 .72; .86 .32 .03; .05 .56 .38];
+lines4 = [0.30 .33 .37; .86 .38 .02; .00 .42 .72; .00 .55 .36];
+styles = {'--',':','-.','-'};
+stats = cell(1,3);
+for j = 1:3
+    data = load(result_file,names{j});
+    assert(isfield(data,names{j}),'缺少 %s。',names{j});
+    group = data.(names{j});
+    assert(group.noise_mag==noise_mag && group.sigma_px==sigmas(j),'%s 噪声参数不匹配。',names{j});
+    d = paper_stats(group.cases,keys);
+    stats{j} = d;
+    fprintf('%s  全部 %d  四法共同正确 %d  初始双星 %d\n', ...
+        labels{j},numel(d.index),nnz(d.common),nnz(d.two));
+    disp(table(methods',d.success',d.mean_add',d.mean_ms',d.rms',d.n90',d.n95', ...
+        'VariableNames',{'Method','Success_pct','Additional','Compute_ms','RMSE_arcsec','N90','N95'}));
+end
+paper1 = [stats{:}];
+counts = arrayfun(@(x) nnz(x.common),paper1);
+paired = sprintf('四法共同正确 n = %d / %d / %d',counts);
+new_panel('识别与计算性能',2,2);
+nexttile
+grouped_methods(vertcat(paper1.success),methods,colors,labels,'全部样本唯一正确率','正确率（%）');
+xlim([0 100]);
+nexttile
+grouped_methods(vertcat(paper1.mean_add),methods,colors,labels, ...
+    {'平均追加开启数',paired},'视场数（个）');
+nexttile
+grouped_methods(vertcat(paper1.mean_ms),methods,colors,labels, ...
+    '全部样本平均计算时间（含初始化及复用计时）','时间（ms）');
+nexttile
+grouped_methods(vertcat(paper1.rms),methods,colors,labels, ...
+    {'姿态误差均方根',paired},'姿态误差（角秒）');
+
+new_panel('双星就绪后的时间成本',2,2);
+for k = 1:numel(field_ms)
+    times = vertcat(paper1.paired_ms) + field_ms(k)*vertcat(paper1.mean_add);
+    nexttile
+    grouped_methods(times,methods,colors,labels, ...
+        {sprintf('单视场采集 %g ms',field_ms(k)),paired},'计算与追加采集合计（ms）');
+end
+
+% 上排以全部样本为分母，包括初始已成功的样本。下排仅计初始恰有两颗星的样本。
+new_panel('开启预算与累计成功率',2,3);
+for row = 1:2
+    for j = 1:3
+        d = paper1(j);
+        if row==1
+            y = d.recognition;
+            heading = '唯一正确识别';
+            n = numel(d.index);
+        else
+            y = d.detection;
+            heading = '获得第三颗星';
+            n = nnz(d.two);
+        end
+        nexttile
+        hold on
+        for m = 1:4
+            stairs(0:49,y(:,m),'Color',lines4(m,:),'LineStyle',styles{m},'LineWidth',1.6);
+        end
+        xlim([0 49]); ylim([0 100]); grid on
+        title(sprintf('%s  %s（n = %d）',labels{j},heading,n));
+        xlabel('最多追加开启视场数（个）'); ylabel('累计比例（%）');
+        if j==1, legend(methods,'Location','southeast','Box','off'); end
+    end
+end
+
+new_panel('相对独立串行的追加开启数',3,1);
+for j = 1:3
+    d = paper1(j);
+    nexttile
+    b = barh(1:3,d.rates,'stacked','EdgeColor','none');
+    palette = [.09 .58 .48; .77 .82 .86; .94 .45 .21];
+    for k = 1:3
+        b(k).FaceColor = palette(k,:);
+        for m = 1:3
+            v = d.rates(m,k);
+            if v>=5
+                text(sum(d.rates(m,1:k))-v/2,m,sprintf('%.1f%%',v),'HorizontalAlignment','center');
+            end
+        end
+    end
+    set(gca,'YDir','reverse','YTick',1:3,'YTickLabel',methods(2:end));
+    xlim([0 100]); xlabel('共同正确样本占比（%）');
+    title(sprintf('%s  相对独立串行（n = %d）',labels{j},counts(j)));
+    if j==1, legend(b,{'少开','持平','多开'},'Orientation','horizontal','Location','northoutside'); end
+end
+
+if show_cases
+    new_panel('逐组对比',3,2);
+    for j = 1:3
+        d = paper1(j);
+        for k = 1:2
+            nexttile
+            if k==1
+                y = d.additional(:,1)-d.additional(:,2:4);
+                y(~d.common,:) = NaN;
+                first = 2;
+                heading = '相对独立串行少开数（共同正确）';
+                unit = '视场数（个）';
+            else
+                y = d.ms;
+                first = 1;
+                heading = '计算时间（全部样本）';
+                unit = '时间（ms）';
+            end
+            hold on
+            for m = first:4
+                plot(d.index,y(:,m-first+1),'Color',lines4(m,:),'LineStyle',styles{m});
+            end
+            grid on
+            title([labels{j} '  ' heading]); xlabel('姿态编号'); ylabel(unit);
+            if j==1, legend(methods(first:end),'Orientation','horizontal','Location','northoutside'); end
+        end
+    end
+end
+
+function d = paper_stats(rows,keys)
+% 仅在指定四种方法之间配对，不能直接用原有 paired.common 或 speed.common。
+assert(~isempty(rows) && all(isfield(rows,keys)),'缺少四法逐组结果，请使用 new3 fast 文件。');
+[d.index,order] = sort([rows.index]);
+rows = rows(order);
+n = numel(rows);
+d.two = reshape([rows.initial_stars],[],1)==2;
+d.ok = false(n,4);
+d.ms = nan(n,4);
+d.additional = nan(n,4);
+d.third = nan(n,4);
+err = nan(n,4);
+for m = 1:4
+    a = [rows.(keys{m})];
+    d.ok(:,m) = [a.correct]' & [a.n_candidates]'==1;
+    d.ms(:,m) = 1000*[a.compute_s]';
+    d.additional(:,m) = [a.additional]';
+    err(:,m) = [a.error_arcsec]';
+    if strcmp(keys{m},'blind')
+        % 独立串行的 field_hits 每行记录 [视场编号,新增星数]，没有 third_step。
+        for i = find(d.two)'
+            hits = a(i).field_hits;
+            if isempty(hits), continue; end
+            t = find(hits(:,2)>0,1);
+            if ~isempty(t), d.third(i,m) = t; end
+        end
+    else
+        d.third(:,m) = [a.third_step]';
+    end
+end
+d.common = all(d.ok,2);
+d.success = 100*mean(d.ok,1);
+d.mean_ms = mean(d.ms,1);
+d.mean_add = nan(1,4);
+d.paired_ms = nan(1,4);
+d.rms = nan(1,4);
+d.rates = nan(3,3);
+if any(d.common)
+    x = d.additional(d.common,:);
+    d.mean_add = mean(x,1);
+    d.paired_ms = mean(d.ms(d.common,:),1);
+    d.rms = sqrt(mean(err(d.common,:).^2,1));
+    delta = x(:,1)-x(:,2:4);
+    d.rates = 100*[mean(delta>0,1)' mean(delta==0,1)' mean(delta<0,1)'];
+end
+% 错误或未唯一识别始终计为失败。第三星未检出的 NaN 也不会计入分子。
+d.recognition = nan(50,4);
+d.detection = nan(50,4);
+for k = 0:49
+    d.recognition(k+1,:) = 100*mean(d.ok & (d.additional<=k),1);
+    if any(d.two)
+        d.detection(k+1,:) = 100*mean(d.third(d.two,:)<=k,1);
+    end
+end
+% 第1行对应0次追加。未达到的目标用 NaN 表示。
+d.n90 = first_budget(d.recognition,90);
+d.n95 = first_budget(d.recognition,95);
+end
+
+function v = first_budget(curve,target)
+v = nan(1,size(curve,2));
+for m = 1:numel(v)
+    i = find(curve(:,m)>=target,1);
+    if ~isempty(i), v(m) = i-1; end
+end
+end
+
+function new_panel(label,r,c)
+figure('Name',label,'NumberTitle','off','Color','w','Units','normalized', ...
+    'Position',[.06 .10 .88 .78]);
+tiledlayout(r,c,'TileSpacing','compact','Padding','compact');
+end
+
+function file = locate_result(root,name)
+file = '';
+paths = {fullfile(root,name),fullfile(pwd,name),which(name)};
+for i = 1:numel(paths)
+    if ~isempty(paths{i}) && isfile(paths{i})
+        file = paths{i};
+        return;
+    end
+end
+end
+
+function grouped_methods(values,methods,colors,labels,heading,unit)
+ax = gca;
+bars = barh(ax,1:numel(methods),values','grouped','EdgeColor','none');
+for j = 1:3
+    bars(j).FaceColor = colors(j,:);
+end
+set(ax,'YTick',1:numel(methods),'YTickLabel',methods,'YDir','reverse', ...
+    'Box','off','XGrid','on','GridAlpha',0.15,'FontSize',10);
+title(ax,heading);
+xlabel(ax,unit);
+legend(ax,bars,labels,'Location','southoutside','Orientation','horizontal','Box','off');
+if ~any(isfinite(values(:)))
+    text(ax,0.5,0.5,'无共同有效样本','Units','normalized','HorizontalAlignment','center');
+end
+end
