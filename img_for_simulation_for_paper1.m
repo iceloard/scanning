@@ -1,5 +1,5 @@
 %% img_for_simulation_for_paper1
-% 直接运行。读取 new3 fast 与 new2 的逐组结果，不改写数据或保存图片。
+% 直接运行。默认只读取 new4 的七法结果，不改写数据或保存图片。
 % blind 是独立串行，serial 是使用双星候选的顺序扫描，两者不可替换。
 % joint 使用角距与星等差联合加权。batch 是原批量完整观测，使用角距、
 % 绝对星等及未检出约束评价候选，再按加权检出概率选场。
@@ -7,28 +7,38 @@ noise_mag = 0.5;
 field_ms = [10 20 50 100];
 show_cases = true;  % 显示按原姿态编号排列的逐组结果
 root_dir = fileparts(mfilename('fullpath'));
-result_name = sprintf('Simulation_for_all_results_new3_%gmag_fast.mat',noise_mag);
+use_legacy = false; % 仅为回看旧结果设为 true，旧版各方法投影及计时条件不同。
+if use_legacy
+    warning('回看旧数据：各策略未统一使用快速投影，时间不能用于 new4 公平比较。');
+    result_name = sprintf('Simulation_for_all_results_new3_%gmag_fast.mat',noise_mag);
+else
+    result_name = sprintf('Simulation_for_all_results_new4_%gmag_fast.mat',noise_mag);
+end
 result_file = locate_result(root_dir,result_name);
-assert(~isempty(result_file),'未找到 %s，请检查 noise_mag 或运行 Simulation_for_all_new3。',result_name);
+assert(~isempty(result_file),'未找到 %s，请检查 noise_mag 或运行 Simulation_for_all_new4。',result_name);
 fprintf('读取 %s\n',result_file);
 extra_name = sprintf('Simulation_for_all_results_new2_%gmag.mat',noise_mag);
-extra_file = locate_result(root_dir,extra_name);
-keys = {'blind','position','binary','angular','joint','batch'};
+if use_legacy, extra_file = locate_result(root_dir,extra_name); end
+keys = {'blind','position','binary','angular','joint','gain','batch'};
 nMethods = numel(keys);
-methods = {'独立串行','位置增益','二元增益','角距加权','联合加权','目前方法'};
+methods = {'独立串行','位置增益','二元增益','角距加权','联合加权','多步预测','目前方法'};
 names = {'result_05px','result_10px','result_15px'};
 sigmas = [0.5 1 1.5];
 labels = {'0.5 px','1.0 px','1.5 px'};
 colors = [0 .38 .72; .86 .32 .03; .05 .56 .38];
-methodColors = [0.30 .33 .37; .50 .24 .68; .72 .50 .02; .86 .38 .02; .00 .42 .72; .00 .55 .36];
-styles = {'--','-.',':','--','-.','-'};
+methodColors = [0.30 .33 .37; .50 .24 .68; .72 .50 .02; .86 .38 .02; .00 .42 .72; .78 .15 .35; .00 .55 .36];
+styles = {'--','-.',':','--','-.','--','-'};
 stats = cell(1,3);
 for j = 1:3
     data = load(result_file,names{j});
     assert(isfield(data,names{j}),'缺少 %s。',names{j});
     group = data.(names{j});
     assert(group.noise_mag==noise_mag && group.sigma_px==sigmas(j),'%s 噪声参数不匹配。',names{j});
-    if ~all(isfield(group.cases,{'position','binary'}))
+    if ~use_legacy
+        assert(isfield(group,'schema') && strcmp(group.schema,'new4_fast_v1') && ...
+            isequal(group.paired.keys,keys),'%s 不是匹配的 new4 七法结果。',names{j});
+        rows = group.cases;
+    elseif ~all(isfield(group.cases,{'position','binary'}))
         assert(~isempty(extra_file),'缺少位置增益和二元增益，请运行 Simulation_for_all_new2 生成 %s。',extra_name);
         if j==1, fprintf('读取 %s\n',extra_file); end
         extra = load(extra_file,names{j});
@@ -40,14 +50,14 @@ for j = 1:3
     end
     d = paper_stats(rows,keys);
     stats{j} = d;
-    fprintf('%s  全部 %d  六法共同正确 %d  初始双星 %d\n', ...
+    fprintf('%s  全部 %d  七法共同正确 %d  初始双星 %d\n', ...
         labels{j},numel(d.index),nnz(d.common),nnz(d.two));
     disp(table(methods',d.success',d.mean_add',d.mean_ms',d.rms',d.n90',d.n95', ...
         'VariableNames',{'Method','Success_pct','Additional','Compute_ms','RMSE_arcsec','N90','N95'}));
 end
 paper1 = [stats{:}];
 counts = arrayfun(@(x) nnz(x.common),paper1);
-paired = sprintf('六法共同正确 n = %d / %d / %d',counts);
+paired = sprintf('七法共同正确 n = %d / %d / %d',counts);
 new_panel('识别与计算性能',2,2);
 nexttile
 grouped_methods(vertcat(paper1.success),methods,colors,labels,'全部样本唯一正确率','正确率（%）');
@@ -57,10 +67,22 @@ grouped_methods(vertcat(paper1.mean_add),methods,colors,labels, ...
     {'平均追加开启数',paired},'视场数（个）');
 nexttile
 grouped_methods(vertcat(paper1.mean_ms),methods,colors,labels, ...
-    '全部样本平均计算时间（含初始化及复用计时）','时间（ms）');
+    '全部样本平均计算时间（含初始化）','时间（ms）');
 nexttile
 grouped_methods(vertcat(paper1.rms),methods,colors,labels, ...
     {'姿态误差均方根',paired},'姿态误差（角秒）');
+
+if ~use_legacy
+    new_panel('快速投影耗时',1,2);
+    nexttile
+    projections = vertcat(paper1.proj_ms);
+    grouped_methods(projections(:,2:end),methods(2:end),colors,labels, ...
+        '初始及后续重投影（全部样本）','平均投影时间（ms）');
+    nexttile
+    afterInit = vertcat(paper1.reproj_ms);
+    grouped_methods(afterInit(:,2:end),methods(2:end),colors,labels, ...
+        '仅初始选场后的重投影（未发生按零计）','平均追加投影时间（ms）');
+end
 
 new_panel('双星就绪后的时间成本',2,2);
 for k = 1:numel(field_ms)
@@ -141,7 +163,7 @@ if show_cases
             end
             grid on
             title([labels{j} '  ' heading]); xlabel('姿态编号'); ylabel(unit);
-            if j==1, legend(methods(first:end),'NumColumns',3,'Location','northoutside'); end
+            if j==1, legend(methods(first:end),'NumColumns',4,'Location','northoutside'); end
         end
     end
 end
@@ -179,8 +201,8 @@ end
 end
 
 function d = paper_stats(rows,keys)
-% 仅在指定六种方法之间配对，不能直接用原有 paired.common 或 speed.common。
-assert(~isempty(rows) && all(isfield(rows,keys)),'缺少六法逐组结果，请检查 new3 fast 和 new2 文件。');
+% 仅在指定七种方法之间配对，不能直接用原有 paired.common 或 speed.common。
+assert(~isempty(rows) && all(isfield(rows,keys)),'缺少七法逐组结果，请检查结果文件版本。');
 [d.index,order] = sort([rows.index]);
 rows = rows(order);
 n = numel(rows);
@@ -191,8 +213,14 @@ d.ms = nan(n,nMethods);
 d.additional = nan(n,nMethods);
 d.third = nan(n,nMethods);
 err = nan(n,nMethods);
+d.proj_ms = nan(1,nMethods);
+d.reproj_ms = nan(1,nMethods);
 for m = 1:nMethods
     a = [rows.(keys{m})];
+    if m>1 && isfield(rows,'initial_projection_s')
+        d.proj_ms(m) = 1000*mean([a.projection_s]);
+        d.reproj_ms(m) = 1000*mean([a.projection_s]-[rows.initial_projection_s]);
+    end
     d.ok(:,m) = [a.correct]' & [a.n_candidates]'==1;
     d.ms(:,m) = 1000*[a.compute_s]';
     d.additional(:,m) = [a.additional]';
